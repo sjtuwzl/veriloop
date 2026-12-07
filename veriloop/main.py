@@ -1,73 +1,36 @@
-"""极简 CLI 验证入口：演示 Step 1~3 组装起来的完整 ReAct 事件流。
+"""VeriLoop CLI 入口：支持单次研究提问、加载示例论文/数据表、以及一键运行消融评测套件。
 
-运行方式（在 D:\\project_try\\veriloop 下配好 .env 后）：
-    python -m veriloop.main "请帮我计算 (128 * 37) + 459，并解释每一步"
+使用示例（在 D:\\project_try\\veriloop 下）：
+  1. 带内置论文与实验数据表提问：
+     python -m veriloop.main --demo "对比 Transformer 与 FlashAttention-2 的显存访问差异"
+  2. 指定自己的文档与 CSV 表格：
+     python -m veriloop.main --doc path/to/paper.md --csv path/to/results.csv "分析平均延迟"
+  3. 运行内置评测集（基于真实硅基流动 API 生成消融对比表）：
+     python -m veriloop.main --eval
 """
 
 from __future__ import annotations
 
-import ast
+import argparse
 import asyncio
-import operator
-import sys
-from typing import Any
+from pathlib import Path
 
-from pydantic import BaseModel, Field
+from veriloop.app import VeriLoopApp
+from veriloop.config.settings import Settings, get_settings
+from veriloop.core.router import RouteDecision
+from veriloop.core.types import AgentEvent, AgentState, EventType
+from veriloop.eval.metrics import EvalSample
+from veriloop.eval.runner import EvalRunner, load_benchmark_jsonl
+from veriloop.rag.retriever import SiliconFlowRetrievalClient
 
-from veriloop.config.settings import get_settings
-from veriloop.core.engine import AgentEngine
-from veriloop.core.llm import LLMClient
-from veriloop.core.types import AgentEvent, EventType
-from veriloop.tools.base import BaseTool, ToolExecutionContext, ToolRisk
-from veriloop.tools.registry import ToolRegistry
-
-_SAFE_OPS: dict[type[ast.AST], Any] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.Pow: operator.pow,
-    ast.Mod: operator.mod,
-    ast.USub: operator.neg,
-}
-
-
-def _safe_eval_expr(node: ast.AST) -> float:
-    if isinstance(node, ast.Expression):
-        return _safe_eval_expr(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return float(node.value)
-    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_OPS:
-        return _SAFE_OPS[type(node.op)](_safe_eval_expr(node.left), _safe_eval_expr(node.right))
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_OPS:
-        return _SAFE_OPS[type(node.op)](_safe_eval_expr(node.operand))
-    raise ValueError("Only basic arithmetic expressions are allowed")
-
-
-class CalcArgs(BaseModel):
-    expression: str = Field(..., description="基础四则运算表达式，例如 '(128 * 37) + 459'")
-
-
-class DemoCalculatorTool(BaseTool):
-    """MVP 阶段用于验证 ReAct 工具调用闭环的只读安全计算器。"""
-
-    name = "calculator"
-    description = "安全计算数学四则运算表达式并返回精确结果。"
-    args_schema = CalcArgs
-    can_run_concurrently = True
-    risk = ToolRisk.READ
-
-    async def execute(self, args: BaseModel, ctx: ToolExecutionContext) -> str:
-        assert isinstance(args, CalcArgs)
-        tree = ast.parse(args.expression, mode="eval")
-        val = _safe_eval_expr(tree)
-        return f"{args.expression} = {val:g}"
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_SAMPLE_CORPUS_DIR = _PROJECT_ROOT / "veriloop" / "eval" / "dataset" / "corpus"
+_SAMPLE_BENCHMARK = _PROJECT_ROOT / "veriloop" / "eval" / "dataset" / "benchmark.jsonl"
+_SAMPLE_SKILLS_DIR = _PROJECT_ROOT / "examples" / "skills"
 
 
 async def _print_event(event: AgentEvent) -> None:
-    if event.type == EventType.THOUGHT_DELTA:
-        print(event.data["delta"], end="", flush=True)
-    elif event.type == EventType.ANSWER_DELTA:
+    if event.type in (EventType.THOUGHT_DELTA, EventType.ANSWER_DELTA):
         print(event.data["delta"], end="", flush=True)
     elif event.type == EventType.TOOL_CALL_START:
         print(
@@ -82,6 +45,9 @@ async def _print_event(event: AgentEvent) -> None:
             f"{event.data['output_preview']}\n",
             flush=True,
         )
+    elif event.type == EventType.VERIFY_RESULT:
+        verdict = "PASS" if event.data.get("passed") else "REVISE"
+        print(f"\n[Verifier -> {verdict}] {event.data.get('feedback', '')}\n", flush=True)
     elif event.type == EventType.COMPLETE:
         usage = event.data["total_usage"]
         print(
@@ -90,25 +56,108 @@ async def _print_event(event: AgentEvent) -> None:
         )
 
 
-async def run_cli(query: str) -> None:
-    settings = get_settings()
-    registry = ToolRegistry()
-    registry.register(DemoCalculatorTool())
-
-    engine = AgentEngine(
+async def _build_app(
+    settings: Settings,
+    *,
+    db_path: Path,
+    docs: list[Path],
+    csvs: list[Path],
+    use_remote_retrieval: bool = True,
+) -> VeriLoopApp:
+    provider = SiliconFlowRetrievalClient(settings) if use_remote_retrieval else None
+    app = VeriLoopApp(
         settings=settings,
-        llm_client=LLMClient(settings),
-        tool_registry=registry,
+        db_path=db_path,
+        skill_dirs=[_SAMPLE_SKILLS_DIR],
+        retrieval_provider=provider,
     )
-    await engine.execute(query, on_event=_print_event)
+    await app.initialize()
+    for doc_path in docs:
+        await app.ingest_file(doc_path)
+    for csv_path in csvs:
+        app.register_dataset(csv_path)
+    return app
+
+
+async def _run_query(args: argparse.Namespace) -> None:
+    settings = get_settings()
+    docs = [Path(p) for p in args.doc]
+    csvs = [Path(p) for p in args.csv]
+    if args.demo:
+        docs.extend(
+            [
+                _SAMPLE_CORPUS_DIR / "transformer_notes.md",
+                _SAMPLE_CORPUS_DIR / "flashattention_notes.md",
+            ]
+        )
+        csvs.append(_SAMPLE_CORPUS_DIR / "ablation_metrics.csv")
+
+    app = await _build_app(
+        settings,
+        db_path=Path(args.db),
+        docs=docs,
+        csvs=csvs,
+        use_remote_retrieval=not args.offline_bm25,
+    )
+    _state, decision = await app.ask(
+        args.query,
+        session_id=args.session,
+        user_id=args.user,
+        on_event=_print_event,
+    )
+    print(f"[Route: {decision.mode.value} via {decision.decided_by}] {decision.reason}")
+
+
+async def _run_eval(args: argparse.Namespace) -> None:
+    base = get_settings()
+    samples = load_benchmark_jsonl(_SAMPLE_BENCHMARK)
+    docs = [
+        _SAMPLE_CORPUS_DIR / "transformer_notes.md",
+        _SAMPLE_CORPUS_DIR / "flashattention_notes.md",
+    ]
+    csvs = [_SAMPLE_CORPUS_DIR / "ablation_metrics.csv"]
+
+    async def _executor(sample: EvalSample, cfg: Settings) -> tuple[AgentState, RouteDecision]:
+        app = await _build_app(
+            cfg,
+            db_path=Path(":memory:"),
+            docs=docs,
+            csvs=csvs,
+            use_remote_retrieval=not args.offline_bm25,
+        )
+        return await app.ask(sample.query, session_id=f"eval-{sample.sample_id}")
+
+    variants = {
+        "veriloop_full": base,
+        "no_router": base.model_copy(update={"enable_adaptive_router": False}),
+        "no_verifier": base.model_copy(update={"enable_verifier": False}),
+        "no_guardrail": base.model_copy(update={"enable_guardrail": False}),
+    }
+    runner = EvalRunner(_executor)
+    _summaries, md_report = await runner.run_ablation_suite(samples, variants)
+    print("\n" + md_report)
 
 
 def main() -> None:
-    query = " ".join(sys.argv[1:]).strip()
-    if not query:
-        print('Usage: python -m veriloop.main "你的问题"')
-        sys.exit(1)
-    asyncio.run(run_cli(query))
+    parser = argparse.ArgumentParser(description="VeriLoop: Verifiable Agentic RAG & Research Engine")
+    parser.add_argument("query", nargs="?", default="", help="向 VeriLoop 提出的研究或分析问题")
+    parser.add_argument("--demo", action="store_true", help="自动加载内置论文笔记与实验 CSV 语料")
+    parser.add_argument("--eval", action="store_true", help="运行内置基准集与 4 组消融实验对比")
+    parser.add_argument("--doc", action="append", default=[], help="入库本地文档（可重复指定）")
+    parser.add_argument("--csv", action="append", default=[], help="注册本地 CSV/Parquet/JSON 表（可重复指定）")
+    parser.add_argument("--db", default="data/veriloop.db", help="SQLite 数据库路径")
+    parser.add_argument("--session", default="default", help="会话 ID")
+    parser.add_argument("--user", default="default", help="用户 ID（用于长期记忆隔离）")
+    parser.add_argument("--offline-bm25", action="store_true", help="仅使用本地 BM25 检索，不调用远端 Embedding/Rerank")
+    ns = parser.parse_args()
+
+    if ns.eval:
+        asyncio.run(_run_eval(ns))
+        return
+    if not ns.query.strip():
+        parser.print_help()
+        return
+    asyncio.run(_run_query(ns))
 
 
 if __name__ == "__main__":
