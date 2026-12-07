@@ -1,0 +1,5 @@
+config,pass_rate,tool_f1,grounded_rate,avg_tokens,p95_latency_ms
+baseline_no_opt,0.75,0.80,0.72,4800,3200
+veriloop_full,0.92,0.94,0.96,2650,1450
+veriloop_no_router,0.92,0.93,0.95,3100,2480
+veriloop_no_verifier,0.83,0.94,0.78,2400,1280
