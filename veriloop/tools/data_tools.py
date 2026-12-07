@@ -14,12 +14,58 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
+import uuid
 from pathlib import Path
 from typing import Any
 
+import duckdb
 from pydantic import BaseModel, Field
 
 from veriloop.tools.base import BaseTool, ToolExecutionContext, ToolRisk
+
+# ---------------------------------------------------------------------------
+# SQL 安全防护常量
+# ---------------------------------------------------------------------------
+
+_ALLOWED_SQL_PREFIXES = frozenset({"SELECT", "WITH", "DESCRIBE", "EXPLAIN", "SUMMARIZE"})
+
+# 危险写操作 / 外部 IO 表函数：使用独立词边界匹配，避免误伤 created_at 等普通标识符。
+_DANGEROUS_SQL_KEYWORDS: tuple[str, ...] = (
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "DROP",
+    "ALTER",
+    "CREATE",
+    "REPLACE",
+    "TRUNCATE",
+    "ATTACH",
+    "DETACH",
+    "COPY",
+    "EXPORT",
+    "IMPORT",
+    "PRAGMA",
+    "CALL",
+    "LOAD",
+    "INSTALL",
+    "READ_CSV",
+    "READ_CSV_AUTO",
+    "READ_PARQUET",
+    "READ_JSON",
+    "READ_JSON_AUTO",
+    "READ_TEXT",
+    "GLOB",
+)
+
+_DANGEROUS_SQL_RE = re.compile(
+    r"\b(" + "|".join(_DANGEROUS_SQL_KEYWORDS) + r")\b",
+    re.IGNORECASE,
+)
+_FIRST_SQL_TOKEN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)")
+_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 
 class DatasetEntry(BaseModel):
@@ -45,7 +91,29 @@ class DatasetCatalog:
         title: str | None = None,
     ) -> DatasetEntry:
         """注册本地表格文件（支持 .csv / .tsv / .parquet / .json），返回 DatasetEntry。"""
-        raise NotImplementedError
+        path = Path(file_path)
+        if not path.exists():
+            raise ValueError(f"Dataset file does not exist: {path}")
+        if not path.is_file():
+            raise ValueError(f"Dataset path is not a regular file: {path}")
+
+        file_type = path.suffix.lower().lstrip(".")
+        if file_type not in {"csv", "tsv", "parquet", "json"}:
+            suffix_desc = path.suffix or "(no extension)"
+            raise ValueError(
+                f"Unsupported dataset file type {suffix_desc!r} for {path}. "
+                "Supported types: .csv, .tsv, .parquet, .json."
+            )
+
+        resolved_path = str(path.resolve())
+        entry = DatasetEntry(
+            dataset_id=dataset_id or uuid.uuid4().hex,
+            title=title or path.stem,
+            file_path=resolved_path,
+            file_type=file_type,
+        )
+        self._entries[entry.dataset_id] = entry
+        return entry
 
     def get(self, dataset_id: str) -> DatasetEntry | None:
         return self._entries.get(dataset_id)
@@ -66,7 +134,68 @@ def validate_readonly_sql(sql: str) -> str:
        `ATTACH`, `DETACH`, `COPY`, `EXPORT`, `IMPORT`, `PRAGMA`, `CALL`, `LOAD`, `INSTALL`,
        `READ_CSV`, `READ_CSV_AUTO`, `READ_PARQUET`, `READ_JSON`, `READ_JSON_AUTO`, `READ_TEXT`, `GLOB`。
     """
-    raise NotImplementedError
+    if not isinstance(sql, str):
+        raise ValueError("SQL must be a string.")
+
+    # 1. 剥离注释（先块注释，再单行注释），避免注释中的关键字/分号干扰判断。
+    cleaned = _BLOCK_COMMENT_RE.sub(" ", sql)
+    cleaned = _LINE_COMMENT_RE.sub(" ", cleaned).strip()
+    if not cleaned:
+        raise ValueError("SQL is empty after removing comments.")
+
+    # 2. 仅允许一个可选的末尾分号；去掉后主体中不得再出现分号。
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].strip()
+    if ";" in cleaned:
+        raise ValueError("Multiple SQL statements are not allowed (found ';').")
+    if not cleaned:
+        raise ValueError("SQL is empty after removing the trailing semicolon.")
+
+    # 3. 首词必须是只读查询关键字。
+    first_match = _FIRST_SQL_TOKEN_RE.match(cleaned)
+    first_word = first_match.group(1).upper() if first_match else ""
+    if first_word not in _ALLOWED_SQL_PREFIXES:
+        raise ValueError(
+            "Only read-only SQL is allowed. The statement must start with one of: "
+            "SELECT, WITH, DESCRIBE, EXPLAIN, SUMMARIZE."
+        )
+
+    # 4. 独立词边界拦截危险写操作与外部 IO 表函数。
+    dangerous = _DANGEROUS_SQL_RE.search(cleaned)
+    if dangerous is not None:
+        raise ValueError(
+            f"SQL contains a forbidden keyword or table function: '{dangerous.group(1)}'. "
+            "Only read-only queries against the fixed view `dataset` are allowed."
+        )
+
+    return cleaned
+
+
+def _create_dataset_view(conn: duckdb.DuckDBPyConnection, entry: DatasetEntry) -> None:
+    """在给定 DuckDB 连接中把白名单文件安全绑定为固定视图 `dataset`。
+
+    说明：DuckDB 的 `CREATE VIEW ... ?` 不支持参数占位符，因此这里把来自受信
+    `DatasetCatalog`（而非模型输入）的路径做单引号转义后内联到 SQL。Windows 路径统一
+    转换为 POSIX 分隔符，避免反斜杠在 SQL 字符串字面量中被当作转义序列。
+    """
+    file_type = entry.file_type.lower().lstrip(".")
+    path_literal = Path(entry.file_path).as_posix().replace("'", "''")
+
+    if file_type == "csv":
+        statement = f"CREATE OR REPLACE VIEW dataset AS SELECT * FROM read_csv_auto('{path_literal}')"
+    elif file_type == "tsv":
+        statement = (
+            "CREATE OR REPLACE VIEW dataset AS "
+            f"SELECT * FROM read_csv_auto('{path_literal}', delim='\\t')"
+        )
+    elif file_type == "parquet":
+        statement = f"CREATE OR REPLACE VIEW dataset AS SELECT * FROM read_parquet('{path_literal}')"
+    elif file_type == "json":
+        statement = f"CREATE OR REPLACE VIEW dataset AS SELECT * FROM read_json_auto('{path_literal}')"
+    else:
+        raise ValueError(f"Unsupported dataset file type: '{entry.file_type}'")
+
+    conn.execute(statement)
 
 
 class DataSchemaArgs(BaseModel):
@@ -95,7 +224,79 @@ class DataSchemaTool(BaseTool):
         ctx: ToolExecutionContext,
     ) -> tuple[str, dict[str, Any]]:
         """加载数据集到独立内存 DuckDB，返回 Schema 摘要与样例行。"""
-        raise NotImplementedError
+        assert isinstance(args, DataSchemaArgs)
+        entry = self._catalog.get(args.dataset_id)
+        if entry is None:
+            raise ValueError(
+                f"Dataset '{args.dataset_id}' not found in the catalog. "
+                "Register the file or use a valid dataset_id."
+            )
+
+        def _worker() -> tuple[list[dict[str, Any]], int, list[str], list[tuple[Any, ...]]]:
+            conn = duckdb.connect(":memory:")
+            try:
+                _create_dataset_view(conn, entry)
+
+                describe_cursor = conn.execute("DESCRIBE dataset")
+                describe_columns = [d[0] for d in (describe_cursor.description or [])]
+                describe_rows = describe_cursor.fetchall()
+                column_details = [
+                    dict(zip(describe_columns, row, strict=False)) for row in describe_rows
+                ]
+
+                row_count = int(conn.execute("SELECT COUNT(*) FROM dataset").fetchone()[0])
+
+                sample_cursor = conn.execute(f"SELECT * FROM dataset LIMIT {int(args.sample_rows)}")
+                sample_columns = [d[0] for d in (sample_cursor.description or [])]
+                sample_rows = sample_cursor.fetchall()
+                return column_details, row_count, sample_columns, sample_rows
+            finally:
+                conn.close()
+
+        column_details, row_count, sample_columns, sample_rows = await asyncio.to_thread(_worker)
+
+        columns = [str(col.get("column_name", "")) for col in column_details]
+        schema_rows = [
+            (
+                col.get("column_name", ""),
+                col.get("column_type", ""),
+                col.get("null", ""),
+                col.get("key", ""),
+            )
+            for col in column_details
+        ]
+
+        lines: list[str] = [
+            f'Dataset: "{entry.title}" | dataset_id={entry.dataset_id} | '
+            f"file_type={entry.file_type}",
+            "",
+            "Table binding for `data_analysis`:",
+            "- Always reference this data as the fixed table name `dataset` "
+            "(e.g. `SELECT ... FROM dataset`).",
+            "- Never use the file path or dataset_id as a table name.",
+            "",
+            f"Columns ({len(columns)}):",
+            _format_markdown_table(
+                ["column_name", "column_type", "nullable", "key"],
+                schema_rows,
+            ),
+            "",
+            f"Total rows: {row_count}",
+            "",
+            f"Sample rows (first {len(sample_rows)}):",
+            _format_markdown_table(sample_columns, sample_rows),
+        ]
+
+        metadata: dict[str, Any] = {
+            "dataset_id": entry.dataset_id,
+            "title": entry.title,
+            "file_type": entry.file_type,
+            "row_count": row_count,
+            "columns": columns,
+            "column_details": column_details,
+            "sample_rows": len(sample_rows),
+        }
+        return "\n".join(lines), metadata
 
 
 class DataAnalysisArgs(BaseModel):
@@ -125,4 +326,92 @@ class DataAnalysisTool(BaseTool):
         ctx: ToolExecutionContext,
     ) -> tuple[str, dict[str, Any]]:
         """校验只读 SQL、在内存 DuckDB 中建 `dataset` 视图并执行查询，格式化为 Markdown 表格返回。"""
-        raise NotImplementedError
+        assert isinstance(args, DataAnalysisArgs)
+        entry = self._catalog.get(args.dataset_id)
+        if entry is None:
+            raise ValueError(
+                f"Dataset '{args.dataset_id}' not found in the catalog. "
+                "Register the file or use a valid dataset_id."
+            )
+
+        # 在创建连接之前完成只读校验，非法 SQL 直接抛 ValueError。
+        safe_sql = validate_readonly_sql(args.sql)
+
+        def _worker() -> tuple[list[str], list[tuple[Any, ...]], bool]:
+            conn = duckdb.connect(":memory:")
+            try:
+                _create_dataset_view(conn, entry)
+                cursor = conn.execute(safe_sql)
+                headers = [d[0] for d in (cursor.description or [])]
+                if not headers:
+                    return [], [], False
+
+                fetched = cursor.fetchmany(args.max_rows + 1)
+                truncated = len(fetched) > args.max_rows
+                rows = fetched[: args.max_rows]
+                return headers, rows, truncated
+            finally:
+                conn.close()
+
+        headers, rows, truncated = await asyncio.to_thread(_worker)
+
+        if not headers:
+            output = "Query executed successfully but returned no result columns."
+        elif not rows:
+            output = (
+                "Query returned 0 rows.\n"
+                f"Columns: {', '.join(str(h) for h in headers)}"
+            )
+        else:
+            output = (
+                f"DuckDB query result ({len(rows)} row(s) shown"
+                f"{' before truncation' if truncated else ''}):\n"
+                f"{_format_markdown_table(headers, rows)}"
+            )
+
+        if truncated:
+            output += (
+                f"\n\n[Truncated] Only the first {args.max_rows} rows are shown. "
+                "Add aggregation/LIMIT or increase `max_rows` to inspect more rows."
+            )
+
+        metadata: dict[str, Any] = {
+            "dataset_id": entry.dataset_id,
+            "returned_rows": len(rows),
+            "truncated": truncated,
+            "columns": headers,
+            "sql": safe_sql,
+        }
+        return output, metadata
+
+
+# ---------------------------------------------------------------------------
+# Markdown 渲染辅助
+# ---------------------------------------------------------------------------
+
+
+def _escape_markdown_cell(value: Any) -> str:
+    """把任意 DuckDB 返回值安全渲染为单行 Markdown 表格单元格。"""
+    text = "NULL" if value is None else str(value)
+    text = text.replace("\\", "\\\\").replace("|", "\\|")
+    return text.replace("\r\n", "<br>").replace("\r", "<br>").replace("\n", "<br>")
+
+
+def _format_markdown_table(headers: list[str], rows: list[tuple[Any, ...]]) -> str:
+    """将表头与行数据渲染为 GitHub 风格 Markdown 表格。"""
+    if not headers:
+        return "(no columns)"
+
+    escaped_headers = [_escape_markdown_cell(header) for header in headers]
+    lines = [
+        "| " + " | ".join(escaped_headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for row in rows:
+        cells = [_escape_markdown_cell(value) for value in row]
+        if len(cells) < len(headers):
+            cells.extend([""] * (len(headers) - len(cells)))
+        elif len(cells) > len(headers):
+            cells = cells[: len(headers)]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
