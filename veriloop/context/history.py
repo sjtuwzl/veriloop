@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from veriloop.context.token_estimator import CalibratedTokenEstimator
-from veriloop.core.types import Message
+from veriloop.core.types import Message, Role
 from veriloop.storage.db import SQLiteStorage, StoredTurn
 
 RETRIEVAL_TOOL_NAMES: frozenset[str] = frozenset(
@@ -29,7 +29,12 @@ def redact_tool_output_for_history(
     enabled: bool = True,
 ) -> str:
     """将历史轮次的知识库检索大载荷压缩为一行占位提示（enabled=False 或非检索工具原样返回）。"""
-    raise NotImplementedError
+    if enabled and tool_name in RETRIEVAL_TOOL_NAMES:
+        return (
+            f"[Previous {tool_name} result omitted from history "
+            f"({len(output)} chars) — re-query if fresh evidence is needed.]"
+        )
+    return output
 
 
 def expand_turn_to_messages(
@@ -38,7 +43,46 @@ def expand_turn_to_messages(
     redact_retrieval: bool = True,
 ) -> list[Message]:
     """将一轮 StoredTurn 展开为标准 OpenAI 消息序列，并为每条消息打上 `turn_id=turn.turn_id`。"""
-    raise NotImplementedError
+    messages: list[Message] = [
+        Message(role=Role.USER, content=turn.query, turn_id=turn.turn_id)
+    ]
+
+    for step in turn.steps:
+        if not step.tool_calls:
+            continue
+        messages.append(
+            Message(
+                role=Role.ASSISTANT,
+                content=step.preamble,
+                tool_calls=list(step.tool_calls),
+                turn_id=turn.turn_id,
+            )
+        )
+        for result in step.tool_results:
+            messages.append(
+                Message(
+                    role=Role.TOOL,
+                    content=redact_tool_output_for_history(
+                        result.tool_name,
+                        result.output,
+                        enabled=redact_retrieval,
+                    ),
+                    tool_call_id=result.tool_call_id,
+                    name=result.tool_name,
+                    turn_id=turn.turn_id,
+                )
+            )
+
+    if turn.final_answer:
+        messages.append(
+            Message(
+                role=Role.ASSISTANT,
+                content=turn.final_answer,
+                turn_id=turn.turn_id,
+            )
+        )
+
+    return messages
 
 
 async def load_agent_history(
@@ -59,4 +103,70 @@ async def load_agent_history(
     - 若存在最新压缩点且其 `turn_id` 位于拉取的轮次中，以摘要消息开头，仅重放该轮之后的轮次；
     - 在 `token_budget` 约束下从最新轮往前连续装填（至少保留最新一轮）。
     """
-    raise NotImplementedError
+    loaded_scale = await storage.get_latest_token_scale(session_id)
+    if loaded_scale is not None:
+        estimator.set_scale(loaded_scale)
+
+    turns = await storage.get_session_turns(
+        session_id,
+        completed_only=True,
+        limit=max_turns,
+    )
+    if not turns:
+        return [], loaded_scale
+
+    checkpoint_message: Message | None = None
+    checkpoint = await storage.get_latest_checkpoint(session_id)
+    if checkpoint is not None:
+        checkpoint_turn_id, checkpoint_summary, _ = checkpoint
+        turn_ids = {turn.turn_id for turn in turns}
+        if checkpoint_turn_id in turn_ids:
+            checkpoint_message = Message(
+                role=Role.USER,
+                content=f"[Conversation Context Checkpoint]\n{checkpoint_summary}",
+                turn_id=checkpoint_turn_id,
+            )
+            checkpoint_index = next(
+                index
+                for index, turn in enumerate(turns)
+                if turn.turn_id == checkpoint_turn_id
+            )
+            # 压缩点之前的轮次已被摘要覆盖，不再重复加载原文。
+            turns = turns[checkpoint_index + 1 :]
+
+    remaining_budget = token_budget
+    if checkpoint_message is not None:
+        remaining_budget -= estimator.estimate_message(checkpoint_message)
+
+    # 从最新一轮往前连续装填：遇到第一个放不下的较老轮次立即停止。
+    selected_turns: list[list[Message]] = []
+    for turn in reversed(turns):
+        turn_messages = expand_turn_to_messages(
+            turn,
+            redact_retrieval=redact_retrieval,
+        )
+        turn_tokens = sum(
+            estimator.estimate_message(message) for message in turn_messages
+        )
+
+        if not selected_turns:
+            # 最新一轮即使超出预算也强制保留，交由压缩器做轮内切分。
+            selected_turns.append(turn_messages)
+            remaining_budget -= turn_tokens
+            continue
+
+        if turn_tokens > remaining_budget:
+            break
+
+        selected_turns.append(turn_messages)
+        remaining_budget -= turn_tokens
+
+    selected_turns.reverse()
+
+    history_messages: list[Message] = []
+    if checkpoint_message is not None:
+        history_messages.append(checkpoint_message)
+    for turn_messages in selected_turns:
+        history_messages.extend(turn_messages)
+
+    return history_messages, loaded_scale
