@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from veriloop.config.settings import Settings
 from veriloop.core.router import RouteDecision
 from veriloop.core.types import AgentState
-from veriloop.eval.metrics import EvalSample, EvalSummary, SampleResult
+from veriloop.eval.metrics import (
+    EvalSample,
+    EvalSummary,
+    SampleResult,
+    aggregate_summary,
+    format_ablation_markdown,
+    score_sample,
+)
 
 # 单样本执行回调：(sample, settings) -> (AgentState, RouteDecision)
 SampleExecutor = Callable[[EvalSample, Settings], Awaitable[tuple[AgentState, RouteDecision]]]
@@ -16,7 +24,20 @@ SampleExecutor = Callable[[EvalSample, Settings], Awaitable[tuple[AgentState, Ro
 
 def load_benchmark_jsonl(path: str | Path) -> list[EvalSample]:
     """从 JSONL 文件加载评测样本集（跳过空行和 `#` 注释行）。"""
-    raise NotImplementedError
+    benchmark_path = Path(path)
+    if not benchmark_path.exists():
+        raise FileNotFoundError(f"Benchmark file not found: {benchmark_path}")
+
+    # utf-8-sig 兼容 Windows 记事本可能写出的 BOM，避免首行 JSON 解析失败。
+    raw_text = benchmark_path.read_text(encoding="utf-8-sig")
+
+    samples: list[EvalSample] = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        samples.append(EvalSample.model_validate_json(line))
+    return samples
 
 
 class EvalRunner:
@@ -33,7 +54,35 @@ class EvalRunner:
         settings: Settings,
     ) -> tuple[EvalSummary, list[SampleResult]]:
         """在指定配置下逐条执行评测集，捕获异常不中断整批任务，返回汇总指标与逐题明细。"""
-        raise NotImplementedError
+        results: list[SampleResult] = []
+
+        for sample in samples:
+            started = time.perf_counter()
+            try:
+                state, decision = await self._executor(sample, settings)
+                latency_ms = (time.perf_counter() - started) * 1000.0
+                mode = getattr(decision, "mode", "")
+                route_mode = getattr(mode, "value", str(mode))
+                result = score_sample(
+                    sample,
+                    state,
+                    route_mode=route_mode,
+                    latency_ms=latency_ms,
+                )
+            except Exception as exc:  # noqa: BLE001 - 单题失败不得中断整批评测
+                latency_ms = (time.perf_counter() - started) * 1000.0
+                result = SampleResult(
+                    sample_id=sample.sample_id,
+                    category=sample.category,
+                    passed=False,
+                    route_mode="",
+                    latency_ms=latency_ms,
+                    error=str(exc),
+                )
+            results.append(result)
+
+        summary = aggregate_summary(config_name, results)
+        return summary, results
 
     async def run_ablation_suite(
         self,
@@ -41,4 +90,15 @@ class EvalRunner:
         variants: dict[str, Settings],
     ) -> tuple[dict[str, EvalSummary], str]:
         """依次运行多组消融配置并生成 Markdown 对比报告。"""
-        raise NotImplementedError
+        summaries: dict[str, EvalSummary] = {}
+
+        for config_name, settings in variants.items():
+            summary, _results = await self.run(
+                samples,
+                config_name=config_name,
+                settings=settings,
+            )
+            summaries[config_name] = summary
+
+        md_report = format_ablation_markdown(list(summaries.values()))
+        return summaries, md_report
