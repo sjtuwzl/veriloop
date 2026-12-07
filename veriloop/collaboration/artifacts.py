@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -45,12 +46,35 @@ class ArtifactStore:
         metadata: dict[str, Any] | None = None,
     ) -> Artifact:
         """发布一条新产物，分配 `art://N` 短句柄并建立双向索引。"""
-        raise NotImplementedError
+        artifact_id = uuid.uuid4().hex
+        handle = self._handles.register_artifact(artifact_id)
+        artifact = Artifact(
+            artifact_id=artifact_id,
+            handle=handle,
+            title=title,
+            content=content,
+            producer=producer,
+            metadata=dict(metadata or {}),
+        )
+        self._by_id[artifact_id] = artifact
+        self._by_handle[handle] = artifact
+        return artifact
 
     def get(self, handle_or_id: str) -> Artifact | None:
         """支持用 `art://N` 短句柄或真实 `artifact_id` 检索产物。"""
-        raise NotImplementedError
+        artifact = self._by_handle.get(handle_or_id)
+        if artifact is not None:
+            return artifact
+
+        artifact = self._by_id.get(handle_or_id)
+        if artifact is not None:
+            return artifact
+
+        resolved_id = self._handles.resolve_id(handle_or_id)
+        if resolved_id != handle_or_id:
+            return self._by_id.get(resolved_id)
+        return None
 
     def list_artifacts(self) -> list[Artifact]:
         """按发布顺序返回所有产物。"""
-        raise NotImplementedError
+        return list(self._by_id.values())

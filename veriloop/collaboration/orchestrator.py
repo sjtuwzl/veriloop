@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
@@ -29,6 +30,11 @@ class SubAgentStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELED = "canceled"
+
+
+_TERMINAL_STATUSES: frozenset[SubAgentStatus] = frozenset(
+    {SubAgentStatus.COMPLETED, SubAgentStatus.FAILED, SubAgentStatus.CANCELED}
+)
 
 
 class SubAgentTask(BaseModel):
@@ -68,7 +74,46 @@ class SubAgentOrchestrator:
         tier: ModelTier = ModelTier.FAST,
     ) -> SubAgentTask:
         """创建并异步派发一个受并发槽位约束的子任务，立即返回 task_id。"""
-        raise NotImplementedError
+        task_id = uuid.uuid4().hex[:12]
+        task = SubAgentTask(
+            task_id=task_id,
+            task_name=task_name,
+            instruction=instruction,
+            tier=tier,
+            status=SubAgentStatus.QUEUED,
+        )
+        done_event = asyncio.Event()
+
+        self._tasks[task_id] = task
+        self._done_events[task_id] = done_event
+        self._bg_handles[task_id] = asyncio.create_task(self._run_task(task))
+        return task
+
+    async def _run_task(self, task: SubAgentTask) -> None:
+        """后台执行单个子任务，并在终态时唤醒所有事件驱动等待者。"""
+        done_event = self._done_events[task.task_id]
+        try:
+            async with self._semaphore:
+                task.status = SubAgentStatus.RUNNING
+                output = await self._runner(task.task_name, task.instruction, task.tier)
+
+            artifact = self._artifacts.publish(
+                title=task.task_name,
+                content=output,
+                producer=task.task_id,
+            )
+            task.artifact_handle = artifact.handle
+            task.summary = output[:240]
+            task.status = SubAgentStatus.COMPLETED
+        except asyncio.CancelledError:
+            task.status = SubAgentStatus.CANCELED
+            raise
+        except Exception as exc:
+            task.status = SubAgentStatus.FAILED
+            task.error = str(exc)
+        finally:
+            done_event.set()
+            self._any_done_event.set()
 
     async def wait(
         self,
@@ -77,11 +122,52 @@ class SubAgentOrchestrator:
         timeout_sec: float = 30.0,
     ) -> list[SubAgentTask]:
         """事件驱动等待指定子任务（或全部活跃子任务）完成，支持超时返回当前快照。"""
-        raise NotImplementedError
+        if task_ids is None:
+            tasks = list(self._tasks.values())
+        else:
+            # 过滤不存在的 task_id，同时保持调用方给定的顺序。
+            tasks = []
+            for tid in task_ids:
+                task = self._tasks.get(tid)
+                if task is not None:
+                    tasks.append(task)
+
+        pending_events = [
+            self._done_events[task.task_id]
+            for task in tasks
+            if task.status not in _TERMINAL_STATUSES
+            and task.task_id in self._done_events
+        ]
+
+        if pending_events:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(event.wait() for event in pending_events)),
+                    timeout=timeout_sec,
+                )
+            except TimeoutError:
+                # 超时不报错，直接返回当前状态快照供调用方决策。
+                pass
+
+        return tasks
 
     async def cancel(self, task_id: str) -> bool:
         """取消指定未完成子任务，返回是否成功发起取消。"""
-        raise NotImplementedError
+        task = self._tasks.get(task_id)
+        if task is None or task.status in _TERMINAL_STATUSES:
+            return False
+
+        handle = self._bg_handles.get(task_id)
+        if handle is None or handle.done():
+            return False
+
+        handle.cancel()
+        # 防御：若任务尚未开始执行，协程体（含 finally）可能不会运行。
+        # 此时由取消方直接推进终态并唤醒等待者，避免 wait 无谓地等到超时。
+        task.status = SubAgentStatus.CANCELED
+        self._done_events[task_id].set()
+        self._any_done_event.set()
+        return True
 
     def list_tasks(self) -> list[SubAgentTask]:
         return list(self._tasks.values())
@@ -107,7 +193,23 @@ class SpawnSubAgentTool(BaseTool):
         self._orch = orchestrator
 
     async def execute(self, args: BaseModel, ctx: ToolExecutionContext) -> tuple[str, dict[str, Any]]:
-        raise NotImplementedError
+        assert isinstance(args, SpawnSubAgentArgs)
+        task = await self._orch.spawn(
+            task_name=args.task_name,
+            instruction=args.instruction,
+            tier=args.tier,
+        )
+        text = (
+            f"Spawned sub-agent '{task.task_name}' (task_id={task.task_id}, "
+            f"tier={task.tier.value}, status={task.status.value}). "
+            "Use wait_subagents with this task_id to wait for completion, "
+            "then read_artifact with its artifact_handle to read the full output."
+        )
+        return text, {
+            "task_id": task.task_id,
+            "tier": task.tier.value,
+            "status": task.status.value,
+        }
 
 
 class WaitSubAgentsArgs(BaseModel):
@@ -126,7 +228,26 @@ class WaitSubAgentsTool(BaseTool):
         self._orch = orchestrator
 
     async def execute(self, args: BaseModel, ctx: ToolExecutionContext) -> tuple[str, dict[str, Any]]:
-        raise NotImplementedError
+        assert isinstance(args, WaitSubAgentsArgs)
+        tasks = await self._orch.wait(
+            task_ids=args.task_ids,
+            timeout_sec=args.timeout_sec,
+        )
+
+        lines = [f"Sub-agent status snapshot ({len(tasks)} task(s)):"]
+        for task in tasks:
+            lines.append(
+                f"- task_id={task.task_id} | task_name={task.task_name} | "
+                f"status={task.status.value} | "
+                f"artifact_handle={task.artifact_handle or '-'} | "
+                f"summary={task.summary or '-'} | error={task.error or '-'}"
+            )
+        if not tasks:
+            lines.append("- (no matching sub-agent tasks)")
+
+        return "\n".join(lines), {
+            "tasks": [task.model_dump(mode="json") for task in tasks]
+        }
 
 
 class ReadArtifactArgs(BaseModel):
@@ -145,4 +266,12 @@ class ReadArtifactTool(BaseTool):
         self._store = artifact_store
 
     async def execute(self, args: BaseModel, ctx: ToolExecutionContext) -> tuple[str, dict[str, Any]]:
-        raise NotImplementedError
+        assert isinstance(args, ReadArtifactArgs)
+        artifact = self._store.get(args.handle)
+        if artifact is None:
+            raise ValueError(f"Artifact not found for handle or id: {args.handle}")
+        return artifact.content[: args.max_chars], {
+            "handle": artifact.handle,
+            "artifact_id": artifact.artifact_id,
+            "title": artifact.title,
+        }
