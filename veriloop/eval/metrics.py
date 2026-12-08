@@ -283,7 +283,7 @@ def aggregate_summary(config_name: str, results: list[SampleResult]) -> EvalSumm
 
 
 def format_ablation_markdown(summaries: list[EvalSummary]) -> str:
-    """将多组消融配置结果渲染为可直接贴进 README / 简历的 Markdown 对比表格。"""
+    """将多组消融配置结果渲染为可直接贴进 README / 实验报告的 Markdown 对比表格。"""
     lines: list[str] = [
         "| Config | Pass@1 | Tool F1 | Grounded | Inj Block | Avg Steps | Avg Tokens | Cache Hit | P95(ms) |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",

@@ -114,4 +114,4 @@ veriloop/
 └── main.py                    # CLI 交互与一键消融入口
 ```
 
-更多架构权衡与面试深度设计细节，请参阅 [DESIGN.md](./DESIGN.md)。
+更多架构权衡与核心工程设计细节，请参阅 [DESIGN.md](./DESIGN.md)。

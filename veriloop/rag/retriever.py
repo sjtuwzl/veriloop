@@ -1,6 +1,6 @@
 """混合检索引擎（Vector + BM25 + RRF + Cross-Encoder Rerank + MMR 去冗）。
 
-算法与工程亮点（借鉴 WeKnora 检索管线并保持纯 Python 透明实现，面试可逐行推公式）：
+算法与工程亮点（借鉴 WeKnora 检索管线并保持纯 Python 透明实现，便于二次开发与消融分析）：
 1. 中英代码混合分词器（tokenize_for_bm25）：保留英文/代码标识符（如 FlashAttention-2、bge-m3），
    中文采用字 unigram + bigram 组合，零外部词典依赖即可稳定命中专业术语。
 2. 透明 Okapi BM25 索引（k1=1.5, b=0.75）+ 余弦向量检索 + RRF 倒数排名融合（k=60）。

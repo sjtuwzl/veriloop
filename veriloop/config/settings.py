@@ -2,7 +2,7 @@
 
 设计要点：
 1. 统一对接硅基流动（SiliconFlow）OpenAI 兼容接口，单 Key 同时驱动强/弱对话模型、Embedding 与 Rerank。
-2. 所有核心工程特性均抽象为布尔开关，便于后期跑消融实验（Ablation Study）产出可量化的简历数据。
+2. 所有核心工程特性均抽象为布尔开关，便于后期跑消融实验（Ablation Study）产出可量化的对比数据。
 """
 
 from __future__ import annotations
