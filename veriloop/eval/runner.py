@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -52,34 +53,40 @@ class EvalRunner:
         *,
         config_name: str,
         settings: Settings,
+        concurrency: int = 1,
     ) -> tuple[EvalSummary, list[SampleResult]]:
-        """在指定配置下逐条执行评测集，捕获异常不中断整批任务，返回汇总指标与逐题明细。"""
-        results: list[SampleResult] = []
+        """在指定配置下执行评测集（支持并发加速，严格保序），捕获异常不中断整批任务。"""
+        sem = asyncio.Semaphore(max(1, concurrency))
 
-        for sample in samples:
-            started = time.perf_counter()
-            try:
-                state, decision = await self._executor(sample, settings)
-                latency_ms = (time.perf_counter() - started) * 1000.0
-                mode = getattr(decision, "mode", "")
-                route_mode = getattr(mode, "value", str(mode))
-                result = score_sample(
-                    sample,
-                    state,
-                    route_mode=route_mode,
-                    latency_ms=latency_ms,
-                )
-            except Exception as exc:  # noqa: BLE001 - 单题失败不得中断整批评测
-                latency_ms = (time.perf_counter() - started) * 1000.0
-                result = SampleResult(
-                    sample_id=sample.sample_id,
-                    category=sample.category,
-                    passed=False,
-                    route_mode="",
-                    latency_ms=latency_ms,
-                    error=str(exc),
-                )
-            results.append(result)
+        async def _run_one(sample: EvalSample) -> SampleResult:
+            async with sem:
+                started = time.perf_counter()
+                try:
+                    state, decision = await self._executor(sample, settings)
+                    latency_ms = (time.perf_counter() - started) * 1000.0
+                    mode = getattr(decision, "mode", "")
+                    route_mode = getattr(mode, "value", str(mode))
+                    return score_sample(
+                        sample,
+                        state,
+                        route_mode=route_mode,
+                        latency_ms=latency_ms,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 单题失败不得中断整批评测
+                    latency_ms = (time.perf_counter() - started) * 1000.0
+                    return SampleResult(
+                        sample_id=sample.sample_id,
+                        category=sample.category,
+                        passed=False,
+                        route_mode="",
+                        latency_ms=latency_ms,
+                        error=str(exc),
+                    )
+
+        if concurrency <= 1:
+            results = [await _run_one(s) for s in samples]
+        else:
+            results = list(await asyncio.gather(*(_run_one(s) for s in samples)))
 
         summary = aggregate_summary(config_name, results)
         return summary, results
@@ -88,6 +95,8 @@ class EvalRunner:
         self,
         samples: list[EvalSample],
         variants: dict[str, Settings],
+        *,
+        concurrency: int = 1,
     ) -> tuple[dict[str, EvalSummary], str]:
         """依次运行多组消融配置并生成 Markdown 对比报告。"""
         summaries: dict[str, EvalSummary] = {}
@@ -97,6 +106,7 @@ class EvalRunner:
                 samples,
                 config_name=config_name,
                 settings=settings,
+                concurrency=concurrency,
             )
             summaries[config_name] = summary
 

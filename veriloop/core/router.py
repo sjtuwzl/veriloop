@@ -91,7 +91,7 @@ _GREETING_TRAILING = ("呀", "啊", "哦", "啦", "呢", "there", "!")
 _MAX_GREETING_LEN = 16
 _EDGE_PUNCT_RE = re.compile(r"^[\s\W_]+|[\s\W_]+$", re.UNICODE)
 
-# 明确的多跳 / 工具 / 数据分析意图词（中文直接子串匹配）
+# 明确的多跳 / 工具 / 数据分析意图词（避免“注意力计算”等论文常见词误触发）
 _COMPLEX_CJK_TERMS: tuple[str, ...] = (
     "对比",
     "比较",
@@ -103,14 +103,12 @@ _COMPLEX_CJK_TERMS: tuple[str, ...] = (
     "多篇",
     "多文档",
     "表格",
-    "统计",
-    "平均",
-    "求和",
-    "汇总",
-    "计算",
     "脚本",
     "技能",
-    "运行",
+    "运行脚本",
+    "执行脚本",
+    "调用脚本",
+    "数据表",
 )
 # 英文意图词必须作为独立单词出现（避免 compare 命中无关子串，同时容忍复数）
 _COMPLEX_ASCII_RE = re.compile(
@@ -121,9 +119,9 @@ _COMPLEX_ASCII_RE = re.compile(
 _ROUTER_SYSTEM_PROMPT = """你是一个查询复杂度路由器。请判断用户问题最适合的执行路径，只输出一个 JSON 对象，不要输出任何解释或 Markdown 代码块。
 
 可选路径（route）：
-- "direct_chat"：寒暄、闲聊、通用常识或无需查证的概念解释，无需检索即可直接回答；
-- "fast_rag"：针对知识库的单跳事实查询，一次检索加一次生成即可回答；
-- "react_agent"：需要多跳推理、跨文档对比、调用 SQL/CSV/表格分析、运行脚本或技能工具的复杂任务。
+- "direct_chat"：寒暄、闲聊、通用常识，无需查知识库即可回答；
+- "fast_rag"：针对单篇论文或单个技术文档的事实、概念、机制或具体数值查询（即使同时问同一篇论文里的 2~3 个参数/指标，如“总参数、激活参数分别是多少”，也一律选 "fast_rag"）；
+- "react_agent"：仅当需要跨多篇文档综合对比、查询 CSV/数据表写 SQL、运行技能脚本、或存在工具调用与多步推理需求时才选 "react_agent"。
 
 输出格式：
 {"route": "direct_chat | fast_rag | react_agent", "reason": "一句话理由", "rewritten_query": "为检索优化后的独立查询，若无改写则原样返回用户问题"}

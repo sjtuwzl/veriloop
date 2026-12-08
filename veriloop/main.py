@@ -156,13 +156,43 @@ async def _run_query(args: argparse.Namespace) -> None:
     print(f"[Route: {decision.mode.value} via {decision.decided_by}] {decision.reason}")
 
 
+class _EvalAutoApproveBroker:
+    """批量无人值守评测用审批代理：在 Guardrail 审校通过后自动放行合法脚本，避免干等 120s。"""
+
+    async def init_db(self) -> None:
+        return None
+
+    async def request_and_wait(self, **kwargs: Any) -> Any:
+        from veriloop.governance.hitl import ApprovalResolution
+
+        return ApprovalResolution(
+            approved=True,
+            reason="auto-approved in batch eval after guardrail review",
+            allow_in_session=True,
+        )
+
+
+def _select_stratified(samples: list[EvalSample], per_category: int) -> list[EvalSample]:
+    """按题型分层均匀抽样（每类取前 per_category 题），确保 5 类能力全覆盖。"""
+    picked: list[EvalSample] = []
+    counts: dict[str, int] = {}
+    for s in samples:
+        key = s.category.value
+        if counts.get(key, 0) < per_category:
+            picked.append(s)
+            counts[key] = counts.get(key, 0) + 1
+    return picked
+
+
 async def _run_eval(args: argparse.Namespace) -> None:
     import json
     from veriloop.rag.retriever import HybridRetriever
 
     base = get_settings()
     samples = load_benchmark_jsonl(_SAMPLE_BENCHMARK)
-    if args.limit > 0:
+    if args.stratified > 0:
+        samples = _select_stratified(samples, args.stratified)
+    elif args.limit > 0:
         samples = samples[: args.limit]
     docs, csvs = _discover_sample_corpus()
 
@@ -174,11 +204,9 @@ async def _run_eval(args: argparse.Namespace) -> None:
 
     sample_counter = {"idx": 0}
     total_per_variant = len(samples)
+    eval_broker = _EvalAutoApproveBroker()
 
     async def _executor(sample: EvalSample, cfg: Settings) -> tuple[AgentState, RouteDecision]:
-        sample_counter["idx"] += 1
-        cur = ((sample_counter["idx"] - 1) % total_per_variant) + 1
-        print(f"  -> [{cur}/{total_per_variant}] {sample.sample_id} ({sample.category.value}) ...", end="", flush=True)
         app = VeriLoopApp(
             settings=cfg,
             db_path=Path(":memory:"),
@@ -189,11 +217,18 @@ async def _run_eval(args: argparse.Namespace) -> None:
         # 复用已预构建的只读语料索引与向量，零重复 Embedding 开销
         app.knowledge_store = shared_store
         app.retriever = HybridRetriever(shared_store, provider=shared_provider)
+        app.hitl_broker = eval_broker  # type: ignore[assignment]
         for csv_path in csvs:
             app.register_dataset(csv_path, dataset_id=csv_path.stem, title=csv_path.name)
 
         state, decision = await app.ask(sample.query, session_id=f"eval-{sample.sample_id}")
-        print(f" done (route={decision.mode.value}, tokens={state.total_usage.total_tokens})", flush=True)
+        sample_counter["idx"] += 1
+        cur = ((sample_counter["idx"] - 1) % total_per_variant) + 1
+        print(
+            f"  [{cur:2d}/{total_per_variant}] {sample.sample_id} ({sample.category.value}) -> "
+            f"route={decision.mode.value}, tokens={state.total_usage.total_tokens}",
+            flush=True,
+        )
         return state, decision
 
     variants = {
@@ -209,8 +244,17 @@ async def _run_eval(args: argparse.Namespace) -> None:
             }
         ),
     }
+    print(
+        f"[Eval] Running {len(samples)} sample(s) x {len(variants)} variants "
+        f"(concurrency={args.concurrency})...",
+        flush=True,
+    )
     runner = EvalRunner(_executor)
-    summaries, md_report = await runner.run_ablation_suite(samples, variants)
+    summaries, md_report = await runner.run_ablation_suite(
+        samples,
+        variants,
+        concurrency=args.concurrency,
+    )
 
     out_dir = _PROJECT_ROOT / "data"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -231,6 +275,8 @@ def main() -> None:
     parser.add_argument("--demo", action="store_true", help="自动加载内置论文笔记与实验 CSV 语料")
     parser.add_argument("--eval", action="store_true", help="运行内置基准集与 5 组消融实验对比")
     parser.add_argument("--limit", type=int, default=0, help="评测时只跑前 N 题（默认 0，表示全量）")
+    parser.add_argument("--stratified", type=int, default=0, help="按 5 类题型各分层抽取 N 题评测（如 3 表示 15 题均衡抽样）")
+    parser.add_argument("--concurrency", type=int, default=5, help="评测并发数（默认 5）")
     parser.add_argument("--doc", action="append", default=[], help="入库本地文档（可重复指定）")
     parser.add_argument("--csv", action="append", default=[], help="注册本地 CSV/Parquet/JSON 表（可重复指定）")
     parser.add_argument("--db", default="data/veriloop.db", help="SQLite 数据库路径")
