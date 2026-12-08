@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable, Iterator
@@ -179,8 +180,23 @@ def _preview_handles(handles: list[str], *, limit: int = 10) -> str:
     return text
 
 
+_NUMERIC_OR_CLAIM_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:%|x|倍|ms|s|b|m|t|k|gb|mb|usd|美元|tflops)|"
+    r"(?:对比|相比|高于|低于|提升|下降|加速|超过|优于|不如)",
+    re.IGNORECASE,
+)
+
+
+def _needs_semantic_judge(answer: str, state: AgentState) -> bool:
+    """条件触发 Stage 2 语义裁判：包含数值/倍数/对比结论或多步推理时启用，避免简单问答白加延迟。"""
+    if _NUMERIC_OR_CLAIM_RE.search(answer or "") is not None:
+        return True
+    tool_rounds = sum(1 for step in state.steps if step.tool_results)
+    return tool_rounds >= 2
+
+
 class CitationVerifier:
-    """两阶段引用与忠实度校验器：机械防伪造引用 → 轻量 FAST 模型语义核验。"""
+    """两阶段引用与忠实度校验器：机械防伪造引用 → 条件触发轻量 FAST 模型语义核验。"""
 
     def __init__(
         self,
@@ -189,11 +205,13 @@ class CitationVerifier:
         enabled: bool = True,
         require_citations_when_retrieved: bool = True,
         max_evidence_chars: int = 8_000,
+        judge_timeout_sec: float = 15.0,
     ) -> None:
         self._llm = llm_client
         self.enabled = enabled
         self.require_citations_when_retrieved = require_citations_when_retrieved
         self.max_evidence_chars = max_evidence_chars
+        self.judge_timeout_sec = judge_timeout_sec
 
     async def verify(
         self,
@@ -247,6 +265,7 @@ class CitationVerifier:
             and _has_tool_evidence(state, messages)
             and not fabricated_citations
             and not missing_citations
+            and _needs_semantic_judge(answer, state)
         ):
             judge_used = True
             try:
@@ -265,11 +284,14 @@ class CitationVerifier:
                         ),
                     ),
                 ]
-                judge_resp = await self._llm.stream_chat(
-                    judge_messages,
-                    tier=ModelTier.FAST,
-                    tools=None,
-                    temperature=0.0,
+                judge_resp = await asyncio.wait_for(
+                    self._llm.stream_chat(
+                        judge_messages,
+                        tier=ModelTier.FAST,
+                        tools=None,
+                        temperature=0.0,
+                    ),
+                    timeout=self.judge_timeout_sec,
                 )
                 payload = _parse_json_object(getattr(judge_resp, "content", "") or "")
                 if payload is not None:

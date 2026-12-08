@@ -148,6 +148,46 @@ async def test_fast_rag_runner_executes_single_pass_with_handles() -> None:
     sent_prompt = "\n".join(m.content for m in llm.calls[0])
     assert "c1" in sent_prompt
     assert c0.chunk_id not in sent_prompt
+    # 确认 FastRAG 将检索证据写入 AgentStep.tool_results，供引文核验与评测器识别 c1/d1
+    assert state.steps[0].tool_results
+    assert state.steps[0].tool_results[0].tool_name == "fast_rag_retrieve"
+    assert "c1" in extract_evidence_handles(state, [])
+
+
+@pytest.mark.asyncio
+async def test_router_detects_cross_version_evolution_as_complex() -> None:
+    router = AdaptiveQueryRouter(llm_client=None, enabled=True, has_knowledge_base=True)
+    decision = await router.route("从 FlashAttention-1 到 FlashAttention-2，并行维度发生了什么变化？")
+    assert decision.mode == RouteMode.REACT_AGENT
+
+
+@pytest.mark.asyncio
+async def test_verifier_skips_semantic_judge_on_simple_non_numeric_single_round() -> None:
+    state = AgentState(
+        session_id="s",
+        request_id="r",
+        query="什么是 PagedAttention",
+        steps=[
+            AgentStep(
+                round_index=0,
+                tool_results=[
+                    ToolResult(
+                        tool_call_id="1",
+                        tool_name="search_knowledge",
+                        success=True,
+                        output="[1] chunk_id=c1 | doc_id=d1\nPagedAttention manages KV cache in non-contiguous blocks.",
+                    )
+                ],
+            )
+        ],
+    )
+    judge_llm = _StubLLM(
+        [LLMResponse(content='{"supported": false, "feedback": "should not be called"}', finish_reason="stop")]
+    )
+    verifier = CitationVerifier(llm_client=judge_llm, enabled=True)
+    rep = await verifier.verify("PagedAttention 使用非连续内存块管理 KV Cache [c1]。", state, [])
+    assert rep.passed is True
+    assert judge_llm.called_tiers == []
 
 
 # ---------------------------------------------------------------------------

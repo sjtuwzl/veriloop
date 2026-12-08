@@ -30,6 +30,7 @@ from veriloop.core.types import (
     Message,
     ModelTier,
     Role,
+    ToolResult,
 )
 from veriloop.rag.retriever import HybridRetriever
 from veriloop.tools.registry import repair_json_str
@@ -148,10 +149,15 @@ def _is_chitchat(query: str) -> bool:
     return False
 
 
+_COMPLEX_EVOLUTION_RE = re.compile(r"从[^，。？！\n]{1,28}到[^，。？！\n]{1,28}")
+
+
 def _has_complex_intent(query: str) -> bool:
     """判断是否命中明确的多跳/工具/数据分析意图词。"""
     lowered = (query or "").lower()
     if any(term in lowered for term in _COMPLEX_CJK_TERMS):
+        return True
+    if _COMPLEX_EVOLUTION_RE.search(query or "") is not None:
         return True
     return _COMPLEX_ASCII_RE.search(lowered) is not None
 
@@ -426,7 +432,19 @@ class FastRAGRunner:
                 on_answer=_on_answer,
             )
 
-            # 4) 回填统一运行态，保持与 AgentEngine 相同的字段语义
+            # 4) 回填统一运行态，并将单次检索证据记入 tool_results，便于 Verifier 与 Eval 核验 [cN] 引用
+            fast_rag_results = (
+                [
+                    ToolResult(
+                        tool_call_id="fast_rag_0",
+                        tool_name="fast_rag_retrieve",
+                        success=True,
+                        output=evidence_block,
+                    )
+                ]
+                if getattr(search_resp, "hits", None)
+                else []
+            )
             state.final_answer = (llm_resp.content or "").strip() or "抱歉，未能基于检索结果生成有效回答。"
             state.is_complete = True
             state.total_usage = llm_resp.usage
@@ -435,7 +453,7 @@ class FastRAGRunner:
                     round_index=0,
                     thought=llm_resp.reasoning_content,
                     tool_calls=[],
-                    tool_results=[],
+                    tool_results=fast_rag_results,
                     usage=llm_resp.usage,
                     ttft_ms=llm_resp.ttft_ms,
                     latency_ms=llm_resp.latency_ms,
