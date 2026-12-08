@@ -153,6 +153,15 @@ class VeriLoopApp:
         # 3) 固定基座 System Prompt + 可选 Level 1 技能目录 + 可选长期记忆，
         #    基座永远位于首位，保证 Prompt Cache 前缀稳定。
         system_parts: list[str] = [DEFAULT_SYSTEM_PROMPT]
+        datasets = self.dataset_catalog.list_entries()
+        if datasets:
+            ds_lines = [
+                "## Available Datasets (DuckDB)",
+                "以下表格数据集已注册，可通过 `data_schema(dataset_id=...)` 与 `data_analysis(dataset_id=..., sql=...)`（表名固定为 `dataset`）分析：",
+            ]
+            for ds in datasets:
+                ds_lines.append(f"- dataset_id=`{ds.dataset_id}` | title=\"{ds.title}\" | type={ds.file_type}")
+            system_parts.append("\n".join(ds_lines))
         skill_catalog = self.skill_manager.render_level1_prompt()
         if skill_catalog:
             system_parts.append(skill_catalog)

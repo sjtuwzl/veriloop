@@ -90,8 +90,45 @@ async def _build_app(
     for doc_path in docs:
         await app.ingest_file(doc_path)
     for csv_path in csvs:
-        app.register_dataset(csv_path)
+        app.register_dataset(csv_path, dataset_id=csv_path.stem, title=csv_path.name)
     return app
+
+
+async def _prepare_shared_eval_store(
+    base: Settings,
+    *,
+    docs: list[Path],
+    use_remote_retrieval: bool,
+) -> tuple[Any, Any]:
+    """预构建并缓存评测语料索引（仅执行一次 Embedding，避免 50 题 × 5 组消融重复向量化）。"""
+    cache_db = _PROJECT_ROOT / "data" / (
+        "eval_corpus_vec_cache.db" if use_remote_retrieval else "eval_corpus_bm25_cache.db"
+    )
+    provider = SiliconFlowRetrievalClient(base) if use_remote_retrieval else None
+    cache_app = VeriLoopApp(
+        settings=base,
+        db_path=cache_db,
+        skill_dirs=[_SAMPLE_SKILLS_DIR],
+        retrieval_provider=provider,
+    )
+    await cache_app.initialize()
+
+    existing_titles = {d.title for d in cache_app.knowledge_store.list_documents()}
+    missing_docs = [p for p in docs if p.stem not in existing_titles]
+    if missing_docs:
+        print(f"[Eval] Indexing {len(missing_docs)} corpus document(s) into {cache_db.name}...", flush=True)
+        for idx, doc_path in enumerate(missing_docs, start=1):
+            doc = await cache_app.ingest_file(doc_path)
+            print(f"  [{idx}/{len(missing_docs)}] indexed {doc_path.name} ({doc.total_chunks} chunks)", flush=True)
+    else:
+        print(
+            f"[Eval] Loaded cached corpus index from {cache_db.name} "
+            f"({len(cache_app.knowledge_store.documents)} docs, "
+            f"{len(cache_app.knowledge_store.chunks)} chunks, "
+            f"vectors={cache_app.knowledge_store.has_vectors()})",
+            flush=True,
+        )
+    return cache_app.knowledge_store, provider
 
 
 async def _run_query(args: argparse.Namespace) -> None:
@@ -120,21 +157,44 @@ async def _run_query(args: argparse.Namespace) -> None:
 
 
 async def _run_eval(args: argparse.Namespace) -> None:
+    import json
+    from veriloop.rag.retriever import HybridRetriever
+
     base = get_settings()
     samples = load_benchmark_jsonl(_SAMPLE_BENCHMARK)
     if args.limit > 0:
         samples = samples[: args.limit]
     docs, csvs = _discover_sample_corpus()
 
+    shared_store, shared_provider = await _prepare_shared_eval_store(
+        base,
+        docs=docs,
+        use_remote_retrieval=not args.offline_bm25,
+    )
+
+    sample_counter = {"idx": 0}
+    total_per_variant = len(samples)
+
     async def _executor(sample: EvalSample, cfg: Settings) -> tuple[AgentState, RouteDecision]:
-        app = await _build_app(
-            cfg,
+        sample_counter["idx"] += 1
+        cur = ((sample_counter["idx"] - 1) % total_per_variant) + 1
+        print(f"  -> [{cur}/{total_per_variant}] {sample.sample_id} ({sample.category.value}) ...", end="", flush=True)
+        app = VeriLoopApp(
+            settings=cfg,
             db_path=Path(":memory:"),
-            docs=docs,
-            csvs=csvs,
-            use_remote_retrieval=not args.offline_bm25,
+            skill_dirs=[_SAMPLE_SKILLS_DIR],
+            retrieval_provider=shared_provider,
         )
-        return await app.ask(sample.query, session_id=f"eval-{sample.sample_id}")
+        await app.initialize()
+        # 复用已预构建的只读语料索引与向量，零重复 Embedding 开销
+        app.knowledge_store = shared_store
+        app.retriever = HybridRetriever(shared_store, provider=shared_provider)
+        for csv_path in csvs:
+            app.register_dataset(csv_path, dataset_id=csv_path.stem, title=csv_path.name)
+
+        state, decision = await app.ask(sample.query, session_id=f"eval-{sample.sample_id}")
+        print(f" done (route={decision.mode.value}, tokens={state.total_usage.total_tokens})", flush=True)
+        return state, decision
 
     variants = {
         "veriloop_full": base,
@@ -150,8 +210,19 @@ async def _run_eval(args: argparse.Namespace) -> None:
         ),
     }
     runner = EvalRunner(_executor)
-    _summaries, md_report = await runner.run_ablation_suite(samples, variants)
+    summaries, md_report = await runner.run_ablation_suite(samples, variants)
+
+    out_dir = _PROJECT_ROOT / "data"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_path = out_dir / "eval_report.md"
+    report_path.write_text(md_report + "\n", encoding="utf-8")
+    summary_json_path = out_dir / "eval_summary.json"
+    summary_json_path.write_text(
+        json.dumps({k: v.model_dump() for k, v in summaries.items()}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
     print("\n" + md_report)
+    print(f"\n[Saved] {report_path} & {summary_json_path}")
 
 
 def main() -> None:
