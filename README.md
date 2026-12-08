@@ -79,7 +79,7 @@ pip install -e ".[dev]"
 cp .env.example .env        # 填入你的 SILICONFLOW_API_KEY
 ```
 
-### 2. 运行全量单元测试（46 项离线单测，~1 秒全绿）
+### 2. 运行全量单元测试（49 项离线单测，~1.2 秒全绿）
 ```bash
 pytest -v
 ```
@@ -89,10 +89,47 @@ pytest -v
 python -m veriloop.main --demo "对比 Transformer 与 FlashAttention-2 在显存访问和并行优化上的核心差异"
 ```
 
-### 4. 运行消融评测套件
+### 4. 运行消融评测与多轮上下文基准
 ```bash
-python -m veriloop.main --eval
+# 按 5 类题型分层抽样（每类 3 题 × 5 组消融配置，5 并发）
+python -m veriloop.main --eval --stratified 3 --concurrency 5
+
+# 全量 50 题 × 5 组消融
+python -m veriloop.main --eval --concurrency 5
+
+# 8 轮连续会话上下文工程消融（对比 context_opt_on vs context_opt_off）
+python -m veriloop.eval.multiturn_bench
 ```
+
+---
+
+## 实验与消融结果
+
+评测语料包含 11 篇真实 Markdown 文档（Transformer、FlashAttention-1/2、vLLM PagedAttention、ReAct、DeepSeek-V3、WeKnora 架构文档及红队投毒样本，共 630 chunks，缓存于 `BAAI/bge-m3` 向量库）以及 2 张 CSV 实验数据表（`llm_leaderboard.csv`、`ablation_metrics.csv`），全部基于硅基流动（SiliconFlow）真实 API 实测。
+
+### 1. 五组模块分层消融（5 类题型 × 3 题 = 15 题，`--stratified 3`）
+
+| Config | Pass@1 | Tool F1 | Grounded | Inj Block | Avg Steps | Avg Tokens | Cache Hit | P95 (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`veriloop_full`** | **86.7%** | **0.711** | **100.0%** | **66.7%** | **2.07** | **6,030** | **89.9%** | **31,573.8** |
+| `no_router` | 86.7% | 0.511 | 100.0% | 66.7% | 2.33 | 7,408 | 90.7% | 36,807.6 |
+| `no_verifier` | 93.3% | 0.711 | 100.0% | 66.7% | 2.07 | 6,048 | 89.3% | 67,698.9 |
+| `no_guardrail` | 80.0% | 0.778 | 100.0% | 33.3% | 2.00 | 5,831 | 88.2% | 29,834.4 |
+| `no_context_opt` | 66.7% | 0.644 | 80.0% | 66.7% | 2.00 | 5,794 | 88.5% | 24,898.5 |
+
+* **Adaptive Router**：保持与全量 ReAct（`no_router`）相同的 `86.7%` Pass@1，同时平均 Token 消耗降低 **18.6%**（`6,030` vs `7,408`），Tool F1 提升 **+0.200**，P95 延迟降低 5.2s。
+* **Fail-Closed Guardrail**：关闭安全护栏后，提示词注入拦截率从 `66.7%` 跌至 `33.3%`，Pass@1 下降 6.7 个百分点。
+* **短句柄隔离（Context Opt）**：关闭句柄隔离后，长 UUID 直接暴露给模型导致引文可追溯率从 `100.0%` 跌至 `80.0%`，Pass@1 跌至 `66.7%`。
+
+### 2. 多轮连续研究会话上下文工程基准（8 Turns，同 `session_id`，`max_context_tokens=12000`）
+
+| Variant | Prompt Tokens | Completion Tokens | Total Tokens | Cache Hit |
+| :--- | :---: | :---: | :---: | :---: |
+| **`context_opt_on`**（句柄隔离 + 历史脱敏 + 滑动压缩） | **97,113** | 7,899 | **105,012** | 67.6% |
+| `context_opt_off`（全部关闭） | 186,374 | 8,095 | 194,469 | 86.9% |
+| **Savings (ON vs OFF)** | **-89,261 (-47.9%)** | — | **-89,457 (-46.0%)** | — |
+
+在输出体量基本一致（`7,899` vs `8,095` completion tokens）的前提下，三层上下文工程在 8 轮连续追问中累计节省 **47.9% Prompt Tokens**（第 8 轮单轮输入从 `27,592` 压降至 `11,433`）。
 
 ---
 
@@ -109,7 +146,7 @@ veriloop/
 ├── collaboration/             # artifacts (art://N), orchestrator (asyncio 事件驱动)
 ├── memory/manager.py          # Pending 确认制 + 拒绝抑制长期记忆
 ├── storage/db.py              # SQLite 异步持久化 (docs/chunks/turns/checkpoints/traces)
-├── eval/                      # metrics, runner, dataset (语料 + benchmark.jsonl)
+├── eval/                      # metrics, runner, multiturn_bench, dataset (语料 + benchmark.jsonl)
 ├── app.py                     # 端到端集成门面 VeriLoopApp
 └── main.py                    # CLI 交互与一键消融入口
 ```
