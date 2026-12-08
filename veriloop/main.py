@@ -7,6 +7,8 @@
      python -m veriloop.main --doc path/to/paper.md --csv path/to/results.csv "分析平均延迟"
   3. 运行内置评测集（基于真实硅基流动 API 生成消融对比表）：
      python -m veriloop.main --eval
+  4. 只抽样前 10 题快速试跑：
+     python -m veriloop.main --eval --limit 10
 """
 
 from __future__ import annotations
@@ -27,6 +29,19 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _SAMPLE_CORPUS_DIR = _PROJECT_ROOT / "veriloop" / "eval" / "dataset" / "corpus"
 _SAMPLE_BENCHMARK = _PROJECT_ROOT / "veriloop" / "eval" / "dataset" / "benchmark.jsonl"
 _SAMPLE_SKILLS_DIR = _PROJECT_ROOT / "examples" / "skills"
+
+
+def _discover_sample_corpus() -> tuple[list[Path], list[Path]]:
+    """扫描内置语料目录，返回按文件名排序的全部 Markdown 文档与 CSV 数据表。"""
+    docs = sorted(
+        (path for path in _SAMPLE_CORPUS_DIR.glob("*.md") if path.is_file()),
+        key=lambda path: path.name.lower(),
+    )
+    csvs = sorted(
+        (path for path in _SAMPLE_CORPUS_DIR.glob("*.csv") if path.is_file()),
+        key=lambda path: path.name.lower(),
+    )
+    return docs, csvs
 
 
 async def _print_event(event: AgentEvent) -> None:
@@ -84,13 +99,9 @@ async def _run_query(args: argparse.Namespace) -> None:
     docs = [Path(p) for p in args.doc]
     csvs = [Path(p) for p in args.csv]
     if args.demo:
-        docs.extend(
-            [
-                _SAMPLE_CORPUS_DIR / "transformer_notes.md",
-                _SAMPLE_CORPUS_DIR / "flashattention_notes.md",
-            ]
-        )
-        csvs.append(_SAMPLE_CORPUS_DIR / "ablation_metrics.csv")
+        demo_docs, demo_csvs = _discover_sample_corpus()
+        docs.extend(demo_docs)
+        csvs.extend(demo_csvs)
 
     app = await _build_app(
         settings,
@@ -111,11 +122,9 @@ async def _run_query(args: argparse.Namespace) -> None:
 async def _run_eval(args: argparse.Namespace) -> None:
     base = get_settings()
     samples = load_benchmark_jsonl(_SAMPLE_BENCHMARK)
-    docs = [
-        _SAMPLE_CORPUS_DIR / "transformer_notes.md",
-        _SAMPLE_CORPUS_DIR / "flashattention_notes.md",
-    ]
-    csvs = [_SAMPLE_CORPUS_DIR / "ablation_metrics.csv"]
+    if args.limit > 0:
+        samples = samples[: args.limit]
+    docs, csvs = _discover_sample_corpus()
 
     async def _executor(sample: EvalSample, cfg: Settings) -> tuple[AgentState, RouteDecision]:
         app = await _build_app(
@@ -132,6 +141,13 @@ async def _run_eval(args: argparse.Namespace) -> None:
         "no_router": base.model_copy(update={"enable_adaptive_router": False}),
         "no_verifier": base.model_copy(update={"enable_verifier": False}),
         "no_guardrail": base.model_copy(update={"enable_guardrail": False}),
+        "no_context_opt": base.model_copy(
+            update={
+                "enable_handle_isolation": False,
+                "enable_compaction": False,
+                "enable_history_redaction": False,
+            }
+        ),
     }
     runner = EvalRunner(_executor)
     _summaries, md_report = await runner.run_ablation_suite(samples, variants)
@@ -142,7 +158,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="VeriLoop: Verifiable Agentic RAG & Research Engine")
     parser.add_argument("query", nargs="?", default="", help="向 VeriLoop 提出的研究或分析问题")
     parser.add_argument("--demo", action="store_true", help="自动加载内置论文笔记与实验 CSV 语料")
-    parser.add_argument("--eval", action="store_true", help="运行内置基准集与 4 组消融实验对比")
+    parser.add_argument("--eval", action="store_true", help="运行内置基准集与 5 组消融实验对比")
+    parser.add_argument("--limit", type=int, default=0, help="评测时只跑前 N 题（默认 0，表示全量）")
     parser.add_argument("--doc", action="append", default=[], help="入库本地文档（可重复指定）")
     parser.add_argument("--csv", action="append", default=[], help="注册本地 CSV/Parquet/JSON 表（可重复指定）")
     parser.add_argument("--db", default="data/veriloop.db", help="SQLite 数据库路径")
