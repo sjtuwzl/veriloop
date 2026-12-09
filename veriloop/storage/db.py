@@ -660,3 +660,63 @@ class SQLiteStorage:
                 }
             )
         return events
+
+    async def delete_document(self, doc_id: str) -> bool:
+        """删除指定文档及其关联分块（依赖 ON DELETE CASCADE）。"""
+        async with self._lock:
+            return await asyncio.to_thread(self._delete_document_sync, doc_id)
+
+    def _delete_document_sync(self, doc_id: str) -> bool:
+        conn = self._get_conn()
+        with conn:
+            cur = conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+            return cur.rowcount > 0
+
+    async def list_sessions(self) -> list[dict[str, Any]]:
+        """按最近活跃时间列出所有对话会话及其轮数。"""
+        async with self._lock:
+            return await asyncio.to_thread(self._list_sessions_sync)
+
+    def _list_sessions_sync(self) -> list[dict[str, Any]]:
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT session_id,
+                   COUNT(*) AS turn_count,
+                   MAX(created_at) AS last_active,
+                   (SELECT query FROM turns t2
+                    WHERE t2.session_id = turns.session_id
+                    ORDER BY t2.seq ASC LIMIT 1) AS first_query
+            FROM turns
+            GROUP BY session_id
+            ORDER BY last_active DESC
+            """
+        ).fetchall()
+        return [
+            {
+                "session_id": row["session_id"],
+                "turn_count": int(row["turn_count"] or 0),
+                "last_active": row["last_active"] or "",
+                "first_query": row["first_query"] or "",
+            }
+            for row in rows
+        ]
+
+    async def clear_session(self, session_id: str) -> int:
+        """清空指定会话的历史轮次与遥测轨迹。"""
+        async with self._lock:
+            return await asyncio.to_thread(self._clear_session_sync, session_id)
+
+    def _clear_session_sync(self, session_id: str) -> int:
+        conn = self._get_conn()
+        with conn:
+            cur = conn.execute("DELETE FROM turns WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM traces WHERE session_id = ?", (session_id,))
+            return cur.rowcount
+
+    async def close(self) -> None:
+        """关闭 SQLite 连接以释放文件句柄。"""
+        async with self._lock:
+            if self._conn is not None:
+                await asyncio.to_thread(self._conn.close)
+                self._conn = None

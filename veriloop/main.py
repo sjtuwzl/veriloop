@@ -273,6 +273,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="VeriLoop: Verifiable Agentic RAG & Research Engine")
     parser.add_argument("query", nargs="?", default="", help="向 VeriLoop 提出的研究或分析问题")
     parser.add_argument("--demo", action="store_true", help="自动加载内置论文笔记与实验 CSV 语料")
+    parser.add_argument("--web", action="store_true", help="启动 Web 控制台（自建库 / API 选择 / 流式查询）")
+    parser.add_argument("--host", default="127.0.0.1", help="Web 服务监听地址（默认 127.0.0.1）")
+    parser.add_argument("--port", type=int, default=8000, help="Web 服务端口（默认 8000）")
     parser.add_argument("--eval", action="store_true", help="运行内置基准集与 5 组消融实验对比")
     parser.add_argument("--limit", type=int, default=0, help="评测时只跑前 N 题（默认 0，表示全量）")
     parser.add_argument("--stratified", type=int, default=0, help="按 5 类题型各分层抽取 N 题评测（如 3 表示 15 题均衡抽样）")
@@ -285,6 +288,12 @@ def main() -> None:
     parser.add_argument("--offline-bm25", action="store_true", help="仅使用本地 BM25 检索，不调用远端 Embedding/Rerank")
     ns = parser.parse_args()
 
+    if ns.web:
+        import uvicorn
+        from veriloop.web.server import create_app
+
+        uvicorn.run(create_app(), host=ns.host, port=ns.port)
+        return
     if ns.eval:
         asyncio.run(_run_eval(ns))
         return

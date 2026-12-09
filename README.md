@@ -75,21 +75,30 @@ flowchart TB
 ```bash
 python -m venv .venv
 .venv\Scripts\activate      # Windows
-pip install -e ".[dev]"
+pip install -e ".[web,dev]"
 cp .env.example .env        # 填入你的 SILICONFLOW_API_KEY
 ```
 
-### 2. 运行全量单元测试（49 项离线单测，~1.2 秒全绿）
+### 2. 运行全量单元测试（50 项离线单测，~1.5 秒全绿）
 ```bash
 pytest -v
 ```
 
-### 3. 运行内置论文与实验数据表 Demo
+### 3. 启动 Web 可视化控制台（自建库 / API 选择 / 流式查询）
+```bash
+python -m veriloop.main --web --port 8000
+# 浏览器打开 http://127.0.0.1:8000
+```
+* **自建知识库**：支持新建/切换独立知识库、拖拽上传 `.md/.txt` 文档与 `.csv/.tsv/.parquet` 实验表、粘贴笔记、查看分块索引，以及一键导入内置论文与数据表。
+* **API 与模型选择**：内置 SiliconFlow、DeepSeek、OpenAI、Ollama 及自定义端点预设，支持在线连通性测试与 6 大消融开关实时切换。
+* **流式研究查询窗口**：SSE 实时展示路由决策、思考过程、工具调用时间线、引文核验状态与高亮 `[cN]` 引用，支持运行中 Steer 纠偏与多轮会话管理。
+
+### 4. CLI 交互与内置 Demo
 ```bash
 python -m veriloop.main --demo "对比 Transformer 与 FlashAttention-2 在显存访问和并行优化上的核心差异"
 ```
 
-### 4. 运行消融评测与多轮上下文基准
+### 5. 运行消融评测与多轮上下文基准
 ```bash
 # 按 5 类题型分层抽样（每类 3 题 × 5 组消融配置，5 并发）
 python -m veriloop.main --eval --stratified 3 --concurrency 5
@@ -147,8 +156,9 @@ veriloop/
 ├── memory/manager.py          # Pending 确认制 + 拒绝抑制长期记忆
 ├── storage/db.py              # SQLite 异步持久化 (docs/chunks/turns/checkpoints/traces)
 ├── eval/                      # metrics, runner, multiturn_bench, dataset (语料 + benchmark.jsonl)
+├── web/                       # FastAPI + SSE 后端与可视化控制台前端 (自建库 / API 选择 / 查询窗口)
 ├── app.py                     # 端到端集成门面 VeriLoopApp
-└── main.py                    # CLI 交互与一键消融入口
+└── main.py                    # CLI 交互、Web 启动与一键消融入口
 ```
 
 更多架构权衡与核心工程设计细节，请参阅 [DESIGN.md](./DESIGN.md)。
