@@ -172,6 +172,8 @@ class AgentState(BaseModel):
     truncated: bool = False
     steps: list[AgentStep] = Field(default_factory=list)
     total_usage: TokenUsage = Field(default_factory=TokenUsage)
+    # 引文溯源映射：短句柄（cN / dN）-> 可点击弹窗所需的文档/分块结构化元数据。
+    citation_map: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     def has_tool_results(self) -> bool:
         """判断是否已经获取过有效工具结果（决定异常时能否走优雅降级合成）。"""

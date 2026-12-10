@@ -32,6 +32,7 @@ from veriloop.core.types import (
     Role,
     ToolResult,
 )
+from veriloop.governance.guardrail import sanitize_retrieved_text
 from veriloop.rag.retriever import HybridRetriever
 from veriloop.tools.registry import repair_json_str
 
@@ -355,11 +356,13 @@ class FastRAGRunner:
         retriever: HybridRetriever,
         handle_registry: HandleRegistry | None = None,
         top_k: int = 5,
+        enable_guardrail: bool = True,
     ) -> None:
         self._llm = llm_client
         self._retriever = retriever
         self._handles = handle_registry
         self._top_k = top_k
+        self._enable_guardrail = enable_guardrail
 
     async def execute(
         self,
@@ -495,6 +498,10 @@ class FastRAGRunner:
                 header += f" | {chunk.doc_title}"
             if chunk.section_path:
                 header += f" | {chunk.section_path}"
-            blocks.append(f"{header}\n{(chunk.content or '').strip()}")
+            content, _ = sanitize_retrieved_text(
+                chunk.content or "",
+                enabled=self._enable_guardrail,
+            )
+            blocks.append(f"{header}\n{content.strip()}")
 
         return "\n\n".join(blocks) if blocks else "（未检索到相关参考片段）"

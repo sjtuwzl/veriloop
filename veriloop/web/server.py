@@ -27,14 +27,16 @@ from pydantic import BaseModel, Field
 from veriloop.app import VeriLoopApp
 from veriloop.config.settings import Settings, get_settings
 from veriloop.core.types import AgentEvent, EventType, Message, ModelTier, Role
+from veriloop.governance.hitl import ApprovalResolution
 from veriloop.main import _EvalAutoApproveBroker, _SAMPLE_SKILLS_DIR, _discover_sample_corpus
+from veriloop.memory.manager import MemoryCategory, MemoryStatus
 from veriloop.rag.retriever import SiliconFlowRetrievalClient
 from veriloop.storage.db import SQLiteStorage
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _TABULAR_EXTS = {".csv", ".tsv", ".parquet"}
-_DOC_EXTS = {".md", ".markdown", ".txt", ".rst", ".log"}
+_DOC_EXTS = {".md", ".markdown", ".txt", ".rst", ".log", ".pdf"}
 
 PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
@@ -121,6 +123,20 @@ def _safe_filename(filename: str) -> str:
     return cleaned or f"file_{uuid.uuid4().hex[:6]}.txt"
 
 
+def _real_hitl_broker(app: VeriLoopApp) -> Any:
+    """返回应用的真实 HITLBroker。
+
+    自动放行模式会在流式请求期间把 `app.hitl_broker` 临时替换为
+    `_EvalAutoApproveBroker`；治理 API 的 list_pending / resolve 必须绕过它，
+    始终访问真正落库的 HITLBroker。
+    """
+    broker = getattr(app, "_real_hitl_broker", None)
+    if broker is None:
+        broker = app.hitl_broker
+        app._real_hitl_broker = broker
+    return broker
+
+
 # ---------------------------------------------------------------------------
 # Pydantic Request / Response Models
 # ---------------------------------------------------------------------------
@@ -134,6 +150,19 @@ class CreateKBRequest(BaseModel):
 class CreateNoteRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=120)
     content: str = Field(..., min_length=1)
+
+
+class AddMemoryRequest(BaseModel):
+    user_id: str = "default"
+    category: str = "fact"
+    content: str = Field(..., min_length=1)
+    status: str = "pending"
+
+
+class ApprovalResolveRequest(BaseModel):
+    approved: bool
+    reason: str = ""
+    allow_in_session: bool = False
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -560,7 +589,7 @@ class WebRuntimeManager:
 
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file type '{ext}'. Supported: .md, .txt, .csv, .tsv, .parquet",
+            detail=f"Unsupported file type '{ext}'. Supported: .md, .txt, .pdf, .csv, .tsv, .parquet",
         )
 
     async def add_note(self, kb_id: str, req: CreateNoteRequest) -> dict[str, Any]:
@@ -801,6 +830,114 @@ def create_app(
     async def import_demo(kb_id: str) -> dict[str, Any]:
         return await runtime.import_demo_corpus(kb_id)
 
+    # --- Long-Term Memory Management ---
+
+    @api.get("/api/kbs/{kb_id}/memories")
+    async def list_memories(
+        kb_id: str,
+        user_id: str = "default",
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        app = await runtime.get_app(kb_id)
+        status_filter: MemoryStatus | None = None
+        if status:
+            try:
+                status_filter = MemoryStatus(status.strip().lower())
+            except ValueError:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid memory status '{status}'. Allowed: pending, active, rejected",
+                )
+        items = await app.memory_manager.list_memories(user_id, status=status_filter)
+        return {"memories": [m.model_dump() for m in items]}
+
+    @api.post("/api/kbs/{kb_id}/memories")
+    async def add_memory(kb_id: str, req: AddMemoryRequest) -> dict[str, Any]:
+        app = await runtime.get_app(kb_id)
+        try:
+            category = MemoryCategory(req.category.strip().lower())
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Invalid memory category '{req.category}'. "
+                    "Allowed: profile, preference, fact, task, interest"
+                ),
+            )
+        try:
+            status = MemoryStatus(req.status.strip().lower())
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid memory status '{req.status}'. Allowed: pending, active, rejected",
+            )
+        item = await app.memory_manager.add_memory(
+            user_id=req.user_id,
+            category=category,
+            content=req.content,
+            status=status,
+        )
+        if item is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Memory was rejected/suppressed or duplicates an existing memory",
+            )
+        return item.model_dump()
+
+    @api.post("/api/kbs/{kb_id}/memories/{memory_id}/confirm")
+    async def confirm_memory(kb_id: str, memory_id: str) -> dict[str, Any]:
+        app = await runtime.get_app(kb_id)
+        try:
+            item = await app.memory_manager.confirm(memory_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found")
+        return item.model_dump()
+
+    @api.post("/api/kbs/{kb_id}/memories/{memory_id}/reject")
+    async def reject_memory(kb_id: str, memory_id: str) -> dict[str, Any]:
+        app = await runtime.get_app(kb_id)
+        try:
+            item = await app.memory_manager.reject(memory_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found")
+        return item.model_dump()
+
+    # --- HITL Approval Management ---
+
+    @api.get("/api/kbs/{kb_id}/approvals")
+    async def list_approvals(
+        kb_id: str,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        app = await runtime.get_app(kb_id)
+        broker = _real_hitl_broker(app)
+        items = await broker.list_pending(session_id=session_id)
+        return {"approvals": [r.model_dump() for r in items]}
+
+    @api.post("/api/kbs/{kb_id}/approvals/{prompt_id}/resolve")
+    async def resolve_approval(
+        kb_id: str,
+        prompt_id: str,
+        req: ApprovalResolveRequest,
+    ) -> dict[str, Any]:
+        app = await runtime.get_app(kb_id)
+        broker = _real_hitl_broker(app)
+        try:
+            resolved = await broker.resolve(
+                prompt_id,
+                ApprovalResolution(
+                    approved=req.approved,
+                    reason=req.reason,
+                    allow_in_session=req.allow_in_session,
+                ),
+            )
+        except ValueError:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Approval '{prompt_id}' not found or already resolved",
+            )
+        return resolved.model_dump()
+
     # --- Sessions ---
 
     @api.get("/api/kbs/{kb_id}/sessions")
@@ -846,8 +983,10 @@ def create_app(
     @api.post("/api/chat/stream")
     async def chat_stream(req: ChatStreamRequest) -> StreamingResponse:
         app = await runtime.get_app(req.kb_id)
-        if req.auto_approve:
-            app.hitl_broker = _EvalAutoApproveBroker()  # type: ignore[assignment]
+        real_broker = _real_hitl_broker(app)
+        # 自动放行只在本次流式请求期间临时生效；结束后立即还原真实 HITLBroker，
+        # 避免治理 API（list_pending / resolve）访问到假的自动放行代理。
+        app.hitl_broker = _EvalAutoApproveBroker() if req.auto_approve else real_broker  # type: ignore[assignment]
 
         stream_request_id = uuid.uuid4().hex[:12]
         event_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -894,6 +1033,7 @@ def create_app(
                             "final_answer": state.final_answer,
                             "total_usage": state.total_usage.model_dump(),
                             "latency_ms": elapsed_ms,
+                            "citations": state.citation_map,
                         },
                     }
                 )
@@ -905,6 +1045,7 @@ def create_app(
                     }
                 )
             finally:
+                app.hitl_broker = real_broker  # type: ignore[assignment]
                 runtime._active_steers.pop(stream_request_id, None)  # noqa: SLF001
                 await event_queue.put(None)
 

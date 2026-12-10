@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,9 @@ class VeriLoopApp:
         self.skill_manager = SkillManager(skill_dirs or [])
         self.memory_manager = MemoryManager(self.db_path, llm_client=self.llm)
         self.hitl_broker = HITLBroker(self.db_path)
+        # 保留真实审批代理引用：无人值守评测 / Web 自动放行可临时替换 hitl_broker，
+        # 但治理查询（list_pending / resolve）必须始终访问真实 HITLBroker。
+        self._real_hitl_broker = self.hitl_broker
         self.policy = ExecutionPolicy(access_level=access_level, run_mode=run_mode)
         self.guardrail = PromptInjectionGuardrail(
             llm_client=self.llm,
@@ -198,6 +202,7 @@ class VeriLoopApp:
                 llm_client=self.llm,
                 retriever=self.retriever,
                 handle_registry=handles,
+                enable_guardrail=self.settings.enable_guardrail,
             )
             state = await fast_rag.execute(
                 query,
@@ -221,9 +226,101 @@ class VeriLoopApp:
                 steer_queue=steer_queue,
             )
 
-        # 7) 保存本轮完整轨迹与自动校准系数，供后续历史恢复与压缩标尺复用。
+        # 7) 引文溯源映射：把本次请求已注册的 chunk/doc 短句柄映射为可点击溯源的结构化元数据。
+        self._populate_citation_map(
+            state,
+            handles,
+            allow_ordinal_fallback=decision.mode == RouteMode.REACT_AGENT,
+        )
+
+        # 8) 保存本轮完整轨迹与自动校准系数，供后续历史恢复与压缩标尺复用。
         await self.storage.save_turn(state, context_token_scale=estimator.scale)
         return state, decision
+
+    def _populate_citation_map(
+        self,
+        state: AgentState,
+        handles: HandleRegistry,
+        *,
+        allow_ordinal_fallback: bool = False,
+    ) -> None:
+        """把请求级 HandleRegistry 中的 chunk/doc 句柄还原为可溯源的文档元数据。
+
+        `HandleRegistry` 只暴露注册/解析方法，没有公开的遍历接口，因此这里读取其
+        内部双向映射 `_chunk_to_alias`（chunk_id -> alias）与 `_doc_to_alias`
+        （doc_id -> alias）；两个别名空间分别为 `cN` / `dN`，不会互相覆盖。
+
+        ReAct 路径的工具返回的是真实 UUID（不经 FastRAG 的显式句柄注册），若模型仍然
+        以 `[cN]` / `[dN]` 形式引用而句柄表为空，则按知识库阅读序做一次 best-effort
+        兜底映射，保证前端引文弹窗至少能展示对应原文而不是空白。
+        """
+        state.citation_map = {}
+        if not handles.enabled:
+            return
+
+        for chunk_id, alias in handles._chunk_to_alias.items():  # noqa: SLF001
+            chunk = self.knowledge_store.get_chunk(chunk_id)
+            if chunk is None:
+                continue
+            state.citation_map[alias] = {
+                "handle": alias,
+                "kind": "chunk",
+                "chunk_id": chunk.chunk_id,
+                "doc_id": chunk.doc_id,
+                "doc_title": chunk.doc_title,
+                "section_path": chunk.section_path,
+                "chunk_index": chunk.chunk_index,
+                "content": chunk.content,
+            }
+
+        for doc_id, alias in handles._doc_to_alias.items():  # noqa: SLF001
+            doc = self.knowledge_store.get_document(doc_id)
+            if doc is None:
+                continue
+            state.citation_map[alias] = {
+                "handle": alias,
+                "kind": "doc",
+                "doc_id": doc.doc_id,
+                "doc_title": doc.title,
+                "total_chunks": doc.total_chunks,
+            }
+
+        if not allow_ordinal_fallback:
+            return
+        if handles._chunk_to_alias or handles._doc_to_alias:  # noqa: SLF001
+            return
+
+        cited_aliases = set(re.findall(r"\[(c\d+|d\d+)\]", state.final_answer or ""))
+        if not cited_aliases:
+            return
+
+        chunks = list(self.knowledge_store.chunks.values())
+        documents = list(self.knowledge_store.documents.values())
+        for alias in sorted(cited_aliases):
+            ordinal = int(alias[1:]) - 1
+            if ordinal < 0:
+                continue
+            if alias.startswith("c") and ordinal < len(chunks):
+                chunk = chunks[ordinal]
+                state.citation_map[alias] = {
+                    "handle": alias,
+                    "kind": "chunk",
+                    "chunk_id": chunk.chunk_id,
+                    "doc_id": chunk.doc_id,
+                    "doc_title": chunk.doc_title,
+                    "section_path": chunk.section_path,
+                    "chunk_index": chunk.chunk_index,
+                    "content": chunk.content,
+                }
+            elif alias.startswith("d") and ordinal < len(documents):
+                doc = documents[ordinal]
+                state.citation_map[alias] = {
+                    "handle": alias,
+                    "kind": "doc",
+                    "doc_id": doc.doc_id,
+                    "doc_title": doc.title,
+                    "total_chunks": doc.total_chunks,
+                }
 
     # ------------------------------------------------------------------
     # 执行路径实现
@@ -311,9 +408,19 @@ class VeriLoopApp:
         """完整 ReAct 路径：挂载全部工具、统一安全治理、上下文工程与引用忠实度校验。"""
         tool_registry = ToolRegistry()
 
-        # RAG 黄金三工具（全部只读，可并发）
-        tool_registry.register(SearchKnowledgeTool(self.retriever))
-        tool_registry.register(ReadDocumentTool(self.knowledge_store))
+        # RAG 黄金三工具（全部只读，可并发；检索正文统一走注入清洗消融开关）
+        tool_registry.register(
+            SearchKnowledgeTool(
+                self.retriever,
+                enable_guardrail=self.settings.enable_guardrail,
+            )
+        )
+        tool_registry.register(
+            ReadDocumentTool(
+                self.knowledge_store,
+                enable_guardrail=self.settings.enable_guardrail,
+            )
+        )
         tool_registry.register(ListDocumentsTool(self.knowledge_store))
 
         # DuckDB 结构化数据分析两工具

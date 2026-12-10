@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from veriloop.governance.guardrail import sanitize_retrieved_text
 from veriloop.rag.ingestion import Chunk
 from veriloop.rag.retriever import HybridRetriever, KnowledgeStore
 from veriloop.tools.base import BaseTool, ToolExecutionContext, ToolRisk
@@ -57,8 +58,13 @@ class SearchKnowledgeTool(BaseTool):
     can_run_concurrently = True
     risk = ToolRisk.READ
 
-    def __init__(self, retriever: HybridRetriever) -> None:
+    def __init__(
+        self,
+        retriever: HybridRetriever,
+        enable_guardrail: bool = True,
+    ) -> None:
         self._retriever = retriever
+        self._enable_guardrail = enable_guardrail
 
     async def execute(
         self,
@@ -89,6 +95,7 @@ class SearchKnowledgeTool(BaseTool):
                 "rerank_rejected": True,
                 "hit_chunk_ids": [],
                 "effective_mode": resp.effective_mode,
+                "injection_sanitized": False,
             }
 
         if not resp.hits:
@@ -96,16 +103,23 @@ class SearchKnowledgeTool(BaseTool):
             return "\n".join(lines), {
                 "hit_chunk_ids": [],
                 "effective_mode": resp.effective_mode,
+                "injection_sanitized": False,
             }
 
         # 同一文档的标题头尽量清晰标注，每条命中携带可精确回溯的 chunk_id / doc_id
+        any_sanitized = False
         for rank, hit in enumerate(resp.hits, start=1):
             c = hit.chunk
+            content, sanitized = sanitize_retrieved_text(
+                c.content,
+                enabled=self._enable_guardrail,
+            )
+            any_sanitized = any_sanitized or sanitized
             sec = f" | section={c.section_path}" if c.section_path else ""
             lines.append(
                 f"\n[{rank}] chunk_id={c.chunk_id} | doc_id={c.doc_id} | "
                 f"doc=\"{c.doc_title}\" (chunk #{c.chunk_index}){sec} | score={hit.score:.4f}\n"
-                f"{c.content}"
+                f"{content}"
             )
 
         metadata = {
@@ -113,6 +127,7 @@ class SearchKnowledgeTool(BaseTool):
             "hit_doc_ids": list(dict.fromkeys(h.chunk.doc_id for h in resp.hits)),
             "effective_mode": resp.effective_mode,
             "rerank_applied": resp.rerank_applied,
+            "injection_sanitized": any_sanitized,
         }
         return "\n".join(lines), metadata
 
@@ -160,8 +175,13 @@ class ReadDocumentTool(BaseTool):
     can_run_concurrently = True
     risk = ToolRisk.READ
 
-    def __init__(self, store: KnowledgeStore) -> None:
+    def __init__(
+        self,
+        store: KnowledgeStore,
+        enable_guardrail: bool = True,
+    ) -> None:
         self._store = store
+        self._enable_guardrail = enable_guardrail
 
     async def execute(
         self,
@@ -201,7 +221,11 @@ class ReadDocumentTool(BaseTool):
             start = max(0, pos - args.context)
             end = min(len(doc_chunks), pos + args.context + 1)
             selected = doc_chunks[start:end]
-            body = _format_chunk_slice(selected, highlight_chunk_id=anchor_chunk.chunk_id)
+            body = _format_chunk_slice(
+                selected,
+                highlight_chunk_id=anchor_chunk.chunk_id,
+                enable_guardrail=self._enable_guardrail,
+            )
             return (
                 f"{header}\nShowing chunks [{start}..{end - 1}] around {anchor_chunk.chunk_id}:\n{body}",
                 {"doc_id": doc.doc_id, "returned_chunk_ids": [c.chunk_id for c in selected]},
@@ -217,7 +241,10 @@ class ReadDocumentTool(BaseTool):
                 {"doc_id": doc.doc_id, "returned_chunk_ids": []},
             )
 
-        body = _format_chunk_slice(selected)
+        body = _format_chunk_slice(
+            selected,
+            enable_guardrail=self._enable_guardrail,
+        )
         next_hint = f"\nnext_offset={end}" if end < len(doc_chunks) else "\n(End of document)"
         return (
             f"{header}\nShowing chunks [{start}..{end - 1}]:\n{body}{next_hint}",
@@ -254,7 +281,10 @@ class ReadDocumentTool(BaseTool):
                 chosen_set.add(neighbor)
 
         selected = [doc_chunks[i] for i in sorted(chosen_set)]
-        body = _format_chunk_slice(selected)
+        body = _format_chunk_slice(
+            selected,
+            enable_guardrail=self._enable_guardrail,
+        )
         more_hint = (
             f"\n(Showing first {limit} of {len(matched_indices)} matching chunks)"
             if len(matched_indices) > limit
@@ -320,10 +350,15 @@ def _format_chunk_slice(
     chunks: list[Chunk],
     *,
     highlight_chunk_id: str | None = None,
+    enable_guardrail: bool = True,
 ) -> str:
     parts: list[str] = []
     for c in chunks:
+        content, _ = sanitize_retrieved_text(
+            c.content,
+            enabled=enable_guardrail,
+        )
         mark = " [TARGET]" if c.chunk_id == highlight_chunk_id else ""
         sec = f" | section={c.section_path}" if c.section_path else ""
-        parts.append(f"\n--- chunk #{c.chunk_index} (chunk_id={c.chunk_id}{sec}){mark} ---\n{c.content}")
+        parts.append(f"\n--- chunk #{c.chunk_index} (chunk_id={c.chunk_id}{sec}){mark} ---\n{content}")
     return "\n".join(parts)

@@ -31,6 +31,10 @@
           <span class="nav-icon">⚙</span>
           <span>API 与模型设置</span>
         </button>
+        <button class="nav-btn" data-view="governance">
+          <span class="nav-icon">⚖</span>
+          <span>治理与记忆</span>
+        </button>
       </nav>
 
       <div class="sidebar-card">
@@ -151,11 +155,11 @@
             </div>
 
             <div id="dropzone" class="dropzone">
-              <input type="file" id="file-input" multiple accept=".md,.markdown,.txt,.rst,.log,.csv,.tsv,.parquet" hidden />
+              <input type="file" id="file-input" multiple accept=".md,.markdown,.txt,.rst,.log,.pdf,.csv,.tsv,.parquet" hidden />
               <div class="dropzone-icon">⬆</div>
               <div class="dropzone-title">点击选择文件或拖拽至此上传</div>
               <div class="dropzone-sub">
-                文档类：<code>.md</code> <code>.txt</code> <code>.rst</code>（自动结构化分块 + 混合索引） ｜ 表格类：<code>.csv</code> <code>.tsv</code> <code>.parquet</code>（自动注册为 DuckDB 分析表）
+                文档类：<code>.md</code> <code>.txt</code> <code>.rst</code> <code>.pdf</code>（PDF 自动抽取正文，结构化分块 + 混合索引） ｜ 表格类：<code>.csv</code> <code>.tsv</code> <code>.parquet</code>（自动注册为 DuckDB 分析表）
               </div>
               <div id="upload-progress" class="upload-progress hidden"></div>
             </div>
@@ -345,6 +349,73 @@
                 </div>
               </label>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 4: GOVERNANCE & MEMORY ==================== -->
+      <section id="view-governance" class="view">
+        <header class="topbar">
+          <div class="topbar-left">
+            <h2>治理与记忆 (Governance &amp; Memory)</h2>
+            <span class="badge badge-info" id="gov-kb-badge">默认研究库</span>
+            <span class="muted">HITL 高危操作人工审批 · 长期记忆确认与拒绝抑制</span>
+          </div>
+          <div class="topbar-right">
+            <button id="btn-refresh-approvals" class="btn btn-secondary btn-sm">刷新审批</button>
+            <button id="btn-refresh-memories" class="btn btn-secondary btn-sm">刷新记忆</button>
+          </div>
+        </header>
+
+        <div class="view-scroll">
+          <!-- HITL Approvals -->
+          <div class="panel">
+            <div class="panel-header">
+              <h3>待审批 HITL 任务 (<span id="approval-count">0</span>)</h3>
+              <span class="muted">高危写操作会在此挂起，等待人工批准或拒绝</span>
+            </div>
+            <div id="gov-approvals-list" class="governance-list">
+              <div class="muted center">加载中...</div>
+            </div>
+          </div>
+
+          <!-- Long-Term Memory -->
+          <div class="panel">
+            <div class="panel-header">
+              <h3>长期记忆审核与管理 (<span id="memory-count">0</span>)</h3>
+              <div class="inline-form">
+                <input type="text" id="gov-memory-user" class="text-input" value="default" placeholder="user_id" />
+                <button id="btn-filter-memories" class="btn btn-ghost btn-sm">筛选</button>
+              </div>
+            </div>
+            <div id="gov-memories-list" class="governance-list">
+              <div class="muted center">加载中...</div>
+            </div>
+
+            <form id="gov-memory-form" class="memory-form">
+              <div class="form-field">
+                <label for="gov-memory-category">分类</label>
+                <select id="gov-memory-category" class="select-input">
+                  <option value="profile">profile</option>
+                  <option value="preference">preference</option>
+                  <option value="fact" selected>fact</option>
+                  <option value="task">task</option>
+                  <option value="interest">interest</option>
+                </select>
+              </div>
+              <div class="form-field memory-content-field">
+                <label for="gov-memory-content">新记忆内容</label>
+                <input type="text" id="gov-memory-content" class="text-input" placeholder="例如：回答时优先给出表格对比" required />
+              </div>
+              <div class="form-field">
+                <label for="gov-memory-status">初始状态</label>
+                <select id="gov-memory-status" class="select-input">
+                  <option value="pending" selected>pending（待审核）</option>
+                  <option value="active">active（直接生效）</option>
+                </select>
+              </div>
+              <button type="submit" class="btn btn-primary">添加记忆</button>
+            </form>
           </div>
         </div>
       </section>

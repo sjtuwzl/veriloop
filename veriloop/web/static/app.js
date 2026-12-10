@@ -14,6 +14,9 @@ const state = {
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+// Per-assistant-message citation lookup: card root element -> { "c1": {...}, "d1": {...} }
+const citationsByCard = new WeakMap();
+
 // ---------------------------------------------------------------------------
 // Toast & API Helpers
 // ---------------------------------------------------------------------------
@@ -85,8 +88,11 @@ function renderMarkdown(md) {
   text = text.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/`([^`]+)`/g, "<code>$1</code>");
 
-  // Highlight VeriLoop citations [c1], [d1], [art://1]
-  text = text.replace(/\[(c\d+|d\d+|art:\/\/\d+)\]/g, '<span class="cite-chip">[$1]</span>');
+  // Highlight VeriLoop citations [c1], [d1], [art://1] and make them clickable for provenance
+  text = text.replace(
+    /\[(c\d+|d\d+|art:\/\/\d+)\]/g,
+    '<span class="cite-chip" data-cite="$1" title="点击查看引文溯源">[$1]</span>'
+  );
 
   // Lists
   text = text.replace(/^(?:- |\* )(.+)$/gm, "<li>$1</li>");
@@ -126,6 +132,8 @@ function switchView(viewName) {
     refreshActiveKbItems();
   } else if (viewName === "config") {
     loadConfig();
+  } else if (viewName === "governance") {
+    loadGovernance();
   }
 }
 
@@ -196,6 +204,7 @@ function renderKBCards() {
       renderKBCards();
       await refreshActiveKbItems();
       await loadSessions();
+      if ($("#view-governance").classList.contains("active")) await loadGovernance();
     });
   });
 
@@ -316,6 +325,69 @@ async function openChunkModal(docId) {
   }
 }
 
+// Reuse the chunk inspector modal to show provenance for a clickable [cN] / [dN] citation.
+function openCitationModal(cite) {
+  if (!cite) return;
+  const modal = $("#chunk-modal");
+  const titleEl = $("#chunk-modal-title");
+  const bodyEl = $("#chunk-modal-body");
+
+  if (cite.kind === "doc") {
+    titleEl.textContent = `${cite.doc_title || "未知文档"} · [${cite.handle}]`;
+    bodyEl.innerHTML = `
+      <div class="chunk-card">
+        <div class="chunk-card-head">
+          <span>文档级引文 · doc_id=${escapeHtml(cite.doc_id || "")}</span>
+          <span>共 ${cite.total_chunks ?? 0} 个分块</span>
+        </div>
+        <div class="cite-meta muted">文档：${escapeHtml(cite.doc_title || "未知文档")}</div>
+        <p class="muted">该引文指向整篇文档，未定位到单一分块。</p>
+        <button type="button" class="btn btn-secondary btn-sm" data-cite-open-doc="${escapeHtml(cite.doc_id || "")}">查看该文档全部分块</button>
+      </div>
+    `;
+    modal.classList.remove("hidden");
+    const opener = bodyEl.querySelector("[data-cite-open-doc]");
+    if (opener) {
+      opener.addEventListener(
+        "click",
+        () => {
+          modal.classList.add("hidden");
+          openChunkModal(opener.dataset.citeOpenDoc);
+        },
+        { once: true }
+      );
+    }
+    return;
+  }
+
+  titleEl.textContent = `${cite.doc_title || "未知文档"} · [${cite.handle}]`;
+  bodyEl.innerHTML = `
+    <div class="chunk-card">
+      <div class="chunk-card-head">
+        <span>#${cite.chunk_index ?? 0} · ${escapeHtml(cite.section_path || "Root")}</span>
+        <span>[${escapeHtml(cite.handle || "")}]</span>
+      </div>
+      <div class="cite-meta muted">文档：${escapeHtml(cite.doc_title || "未知文档")} ｜ doc_id：${escapeHtml(cite.doc_id || "")} ｜ chunk_id：${escapeHtml(cite.chunk_id || "")}</div>
+      <pre>${escapeHtml(cite.content || "")}</pre>
+    </div>
+  `;
+  modal.classList.remove("hidden");
+}
+
+function handleCitationClick(event) {
+  const chip = event.target.closest(".cite-chip");
+  if (!chip) return;
+  const cardEl = chip.closest(".msg-card-assistant");
+  const citations = (cardEl && citationsByCard.get(cardEl)) || {};
+  const alias = chip.dataset.cite || "";
+  const cite = citations[alias];
+  if (!cite) {
+    showToast(`引文 [${alias}] 暂无溯源信息（历史消息或该句柄未命中本次检索）`, "err");
+    return;
+  }
+  openCitationModal(cite);
+}
+
 async function handleFileUpload(fileList) {
   if (!fileList || !fileList.length) return;
   const form = new FormData();
@@ -337,6 +409,180 @@ async function handleFileUpload(fileList) {
   } finally {
     prog.classList.add("hidden");
     $("#file-input").value = "";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Governance & Memory (HITL Approvals + Long-Term Memory)
+// ---------------------------------------------------------------------------
+
+function memoryStatusBadge(status) {
+  const normalized = String(status || "").toLowerCase();
+  const labels = {
+    pending: ["badge-warn", "待审核 pending"],
+    active: ["badge-ok", "已生效 active"],
+    rejected: ["badge-err", "已拒绝 rejected"],
+  };
+  const [cls, label] = labels[normalized] || ["badge", normalized || "unknown"];
+  return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+}
+
+function renderApprovalCard(item) {
+  const args =
+    item.arguments && Object.keys(item.arguments).length
+      ? JSON.stringify(item.arguments, null, 2)
+      : "";
+  return `
+    <div class="gov-card">
+      <div class="gov-card-head">
+        <div>
+          <strong>${escapeHtml(item.tool_name || "unknown_tool")}</strong>
+          <span class="badge badge-warn">HITL · ${escapeHtml(String(item.risk || "unknown").toUpperCase())}</span>
+        </div>
+        <span class="badge">${escapeHtml(item.status || "pending")}</span>
+      </div>
+      <div class="gov-meta">
+        <span>prompt: ${escapeHtml(item.prompt_id || "")}</span>
+        <span>session: ${escapeHtml(item.session_id || "")}</span>
+        <span>${escapeHtml(item.created_at || "")}</span>
+      </div>
+      ${item.summary ? `<div class="gov-content">${escapeHtml(item.summary)}</div>` : ""}
+      ${args ? `<pre class="gov-args">${escapeHtml(args)}</pre>` : ""}
+      <div class="gov-actions">
+        <button class="btn btn-primary btn-sm" data-approve-id="${escapeHtml(item.prompt_id || "")}">批准（允许本会话）</button>
+        <button class="btn btn-danger btn-sm" data-reject-id="${escapeHtml(item.prompt_id || "")}">拒绝</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderMemoryCard(item) {
+  const isPending = String(item.status || "").toLowerCase() === "pending";
+  return `
+    <div class="gov-card">
+      <div class="gov-card-head">
+        <div>
+          <span class="badge badge-info">${escapeHtml(item.category || "fact")}</span>
+          ${memoryStatusBadge(item.status)}
+        </div>
+        <span class="gov-meta">${escapeHtml(item.updated_at || item.created_at || "")}</span>
+      </div>
+      <div class="gov-content">${escapeHtml(item.content || "")}</div>
+      <div class="gov-meta">
+        <span>memory: ${escapeHtml(item.memory_id || "")}</span>
+        <span>user: ${escapeHtml(item.user_id || "default")}</span>
+        ${item.source_session_id ? `<span>session: ${escapeHtml(item.source_session_id)}</span>` : ""}
+      </div>
+      ${
+        isPending
+          ? `<div class="gov-actions">
+               <button class="btn btn-primary btn-sm" data-confirm-memory="${escapeHtml(item.memory_id || "")}">确认生效</button>
+               <button class="btn btn-danger btn-sm" data-reject-memory="${escapeHtml(item.memory_id || "")}">拒绝并抑制</button>
+             </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+async function loadApprovals() {
+  const listEl = $("#gov-approvals-list");
+  const countEl = $("#approval-count");
+  if (!listEl) return;
+  listEl.innerHTML = `<div class="muted center">加载中...</div>`;
+  try {
+    const data = await apiFetch(`/api/kbs/${encodeURIComponent(state.activeKbId)}/approvals`);
+    const items = data.approvals || [];
+    if (countEl) countEl.textContent = items.length;
+    listEl.innerHTML = items.length
+      ? items.map(renderApprovalCard).join("")
+      : `<div class="muted center">当前没有待审批的高危操作。</div>`;
+  } catch (err) {
+    listEl.innerHTML = `<div class="muted center">加载失败：${escapeHtml(err.message)}</div>`;
+    showToast(`加载审批列表失败: ${err.message}`, "err");
+  }
+}
+
+async function loadMemories() {
+  const listEl = $("#gov-memories-list");
+  const countEl = $("#memory-count");
+  if (!listEl) return;
+  const userId = ($("#gov-memory-user")?.value || "default").trim() || "default";
+  listEl.innerHTML = `<div class="muted center">加载中...</div>`;
+  try {
+    const data = await apiFetch(
+      `/api/kbs/${encodeURIComponent(state.activeKbId)}/memories?user_id=${encodeURIComponent(userId)}`
+    );
+    const items = data.memories || [];
+    if (countEl) countEl.textContent = items.length;
+    listEl.innerHTML = items.length
+      ? items.map(renderMemoryCard).join("")
+      : `<div class="muted center">该用户还没有长期记忆条目，可在下方手动添加。</div>`;
+  } catch (err) {
+    listEl.innerHTML = `<div class="muted center">加载失败：${escapeHtml(err.message)}</div>`;
+    showToast(`加载记忆列表失败: ${err.message}`, "err");
+  }
+}
+
+async function loadGovernance() {
+  const kb = getActiveKB();
+  const badge = $("#gov-kb-badge");
+  if (badge) badge.textContent = kb.name || kb.kb_id;
+  await Promise.all([loadApprovals(), loadMemories()]);
+}
+
+async function resolveApproval(promptId, approved) {
+  try {
+    await apiFetch(
+      `/api/kbs/${encodeURIComponent(state.activeKbId)}/approvals/${encodeURIComponent(promptId)}/resolve`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          approved,
+          reason: approved ? "approved from web governance console" : "rejected from web governance console",
+          allow_in_session: Boolean(approved),
+        }),
+      }
+    );
+    showToast(approved ? "已批准（本会话内放行）" : "已拒绝该高危操作", approved ? "ok" : "err");
+    await loadApprovals();
+  } catch (err) {
+    showToast(`审批操作失败: ${err.message}`, "err");
+  }
+}
+
+async function updateMemoryStatus(memoryId, action) {
+  try {
+    await apiFetch(
+      `/api/kbs/${encodeURIComponent(state.activeKbId)}/memories/${encodeURIComponent(memoryId)}/${action}`,
+      { method: "POST" }
+    );
+    showToast(action === "confirm" ? "记忆已确认生效" : "记忆已拒绝并抑制", action === "confirm" ? "ok" : "err");
+    await loadMemories();
+  } catch (err) {
+    showToast(`记忆操作失败: ${err.message}`, "err");
+  }
+}
+
+async function addMemoryFromForm(event) {
+  event.preventDefault();
+  const userId = ($("#gov-memory-user")?.value || "default").trim() || "default";
+  const category = $("#gov-memory-category")?.value || "fact";
+  const content = ($("#gov-memory-content")?.value || "").trim();
+  const status = $("#gov-memory-status")?.value || "pending";
+  if (!content) return;
+  try {
+    const created = await apiFetch(`/api/kbs/${encodeURIComponent(state.activeKbId)}/memories`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: userId, category, content, status }),
+    });
+    $("#gov-memory-content").value = "";
+    showToast(`记忆已写入（${created.status}）`, "ok");
+    await loadMemories();
+  } catch (err) {
+    showToast(`添加记忆失败: ${err.message}`, "err");
   }
 }
 
@@ -581,9 +827,11 @@ function createAssistantCard() {
     </div>
   `;
   $("#chat-messages").appendChild(row);
+  citationsByCard.set(row, {});
   scrollToBottom();
   return {
     row,
+    citations: {},
     routeBadge: row.querySelector(".route-badge"),
     verifierBadge: row.querySelector(".verifier-badge"),
     thoughtDetails: row.querySelector(".thought-details"),
@@ -707,6 +955,10 @@ async function sendQuery(queryText) {
           }
         } else if (type === "summary") {
           const mode = (data.route_mode || "react_agent").toUpperCase();
+          // Persist this assistant message's citation map for clickable [cN] / [dN] provenance.
+          const citations = data.citations || {};
+          card.citations = citations;
+          citationsByCard.set(card.row, citations);
           card.routeBadge.textContent = `Route: ${mode}`;
           card.routeBadge.title = `${data.route_decided_by || ""}: ${data.route_reason || ""}`;
           if (data.final_answer && !rawAnswer) {
@@ -760,6 +1012,7 @@ function bindEvents() {
     renderKBCards();
     await refreshActiveKbItems();
     await loadSessions();
+    if ($("#view-governance").classList.contains("active")) await loadGovernance();
   });
 
   // Session actions
@@ -908,6 +1161,34 @@ function bindEvents() {
     inp.type = isPwd ? "text" : "password";
     $("#btn-toggle-key").textContent = isPwd ? "隐藏" : "显示";
   });
+
+  // Citation chips -> reuse chunk modal for provenance
+  $("#chat-messages").addEventListener("click", handleCitationClick);
+
+  // Governance & Memory actions
+  $("#btn-refresh-approvals").addEventListener("click", loadApprovals);
+  $("#btn-refresh-memories").addEventListener("click", loadMemories);
+  $("#btn-filter-memories").addEventListener("click", loadMemories);
+  $("#gov-memory-user").addEventListener("change", loadMemories);
+  $("#gov-approvals-list").addEventListener("click", (event) => {
+    const approveBtn = event.target.closest("[data-approve-id]");
+    const rejectBtn = event.target.closest("[data-reject-id]");
+    if (approveBtn) {
+      resolveApproval(approveBtn.dataset.approveId, true);
+    } else if (rejectBtn) {
+      resolveApproval(rejectBtn.dataset.rejectId, false);
+    }
+  });
+  $("#gov-memories-list").addEventListener("click", (event) => {
+    const confirmBtn = event.target.closest("[data-confirm-memory]");
+    const rejectBtn = event.target.closest("[data-reject-memory]");
+    if (confirmBtn) {
+      updateMemoryStatus(confirmBtn.dataset.confirmMemory, "confirm");
+    } else if (rejectBtn) {
+      updateMemoryStatus(rejectBtn.dataset.rejectMemory, "reject");
+    }
+  });
+  $("#gov-memory-form").addEventListener("submit", addMemoryFromForm);
 
   // Chunk modal close
   $("#chunk-modal-close").addEventListener("click", () => $("#chunk-modal").classList.add("hidden"));

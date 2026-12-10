@@ -1,5 +1,7 @@
 # VeriLoop — 可观测、可核验、可评测的 Agentic RAG 与研究任务引擎
 
+[![CI](https://github.com/sjtuwzl/veriloop/actions/workflows/ci.yml/badge.svg)](https://github.com/sjtuwzl/veriloop/actions/workflows/ci.yml)
+
 **VeriLoop** 是一款从零手写（不依赖 LangChain / CrewAI 黑盒封装）的 Python 异步 Agent 引擎，面向**技术文档、论文研读与实验数据分析**场景。项目深度吸收腾讯开源企业级知识框架 **WeKnora** 的生产级工程思想，并针对其实际短板在**自适应路由、反思核验、事件驱动协作与轨迹级评测**四个维度完成了差异化重构。
 
 ---
@@ -79,7 +81,7 @@ pip install -e ".[web,dev]"
 cp .env.example .env        # 填入你的 SILICONFLOW_API_KEY
 ```
 
-### 2. 运行全量单元测试（50 项离线单测，~1.5 秒全绿）
+### 2. 运行全量单元测试（54 项离线单测，~1.5 秒全绿）
 ```bash
 pytest -v
 ```
@@ -89,16 +91,24 @@ pytest -v
 python -m veriloop.main --web --port 8000
 # 浏览器打开 http://127.0.0.1:8000
 ```
-* **自建知识库**：支持新建/切换独立知识库、拖拽上传 `.md/.txt` 文档与 `.csv/.tsv/.parquet` 实验表、粘贴笔记、查看分块索引，以及一键导入内置论文与数据表。
+* **自建知识库**：支持新建/切换独立知识库、拖拽上传 `.md/.txt` 文档、`.pdf` 上传解析（自动抽取正文并结构感知分块）与 `.csv/.tsv/.parquet` 实验表、粘贴笔记、查看分块索引，以及一键导入内置论文与数据表。
 * **API 与模型选择**：内置 SiliconFlow、DeepSeek、OpenAI、Ollama 及自定义端点预设，支持在线连通性测试与 6 大消融开关实时切换。
-* **流式研究查询窗口**：SSE 实时展示路由决策、思考过程、工具调用时间线、引文核验状态与高亮 `[cN]` 引用，支持运行中 Steer 纠偏与多轮会话管理。
+* **流式研究查询窗口**：SSE 实时展示路由决策、思考过程、工具调用时间线、引文核验状态与高亮 `[cN]`/`[dN]` 引用，点击引文标记即可弹窗溯源原文片段；支持运行中 Steer 纠偏与多轮会话管理。
+* **治理与记忆管理页**：集中处理 HITL 审批（放行/拒绝挂起中的高权限操作），并对长期记忆条目执行确认/拒绝，拒绝后自动生成抑制记录。
 
-### 4. CLI 交互与内置 Demo
+### 4. Docker 一键启动（Web 控制台）
+```bash
+docker build -t veriloop .
+docker run -p 8000:8000 --env-file .env veriloop
+```
+* 镜像基于 `python:3.12-slim`，以 `pip install -e ".[web]"` 安装依赖，默认以 `0.0.0.0:8000` 启动 Web 服务；`.env` 通过 `--env-file` 注入，无需打进镜像。
+
+### 5. CLI 交互与内置 Demo
 ```bash
 python -m veriloop.main --demo "对比 Transformer 与 FlashAttention-2 在显存访问和并行优化上的核心差异"
 ```
 
-### 5. 运行消融评测与多轮上下文基准
+### 6. 运行消融评测与多轮上下文基准
 ```bash
 # 按 5 类题型分层抽样（每类 3 题 × 5 组消融配置，5 并发）
 python -m veriloop.main --eval --stratified 3 --concurrency 5

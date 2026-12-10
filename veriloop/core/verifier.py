@@ -27,13 +27,17 @@ _HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_])(?:art://\d+|[cd]\d+)(?![A-Za-z0-9_])
 _CHUNK_HANDLE_RE = re.compile(r"c\d+")
 _RETRIEVAL_TOOL_NAMES = frozenset({"search_knowledge", "read_document"})
 
-_JUDGE_SYSTEM_PROMPT = """你是严格的检索增强回答忠实度裁判。请判断候选回答中的关键结论是否都能由给定工具证据支持。
-规则：
-1. 只依据工具证据判断，不得用你自己的先验知识替回答补充依据；
-2. 数值、倍数、日期、专有名词必须与证据完全一致，夸大、缩小或偷换均视为不忠实；
-3. 证据中未涉及但回答声称成立的事实，视为无据；
-4. 只输出一个 JSON 对象，不要输出解释或 Markdown 代码块：
-{"supported": true 或 false, "unsupported_claims": ["与证据冲突或无据的具体结论"], "feedback": "中文修正建议"}"""
+_SEMANTIC_JUDGE_SYSTEM_PROMPT = """你是检索增强回答的忠实度裁判。请判断候选回答中的关键结论是否能由给定工具证据支持。
+判定标准（务必严格执行，避免误拒高质量回答）：
+1. 仅当候选回答出现与证据直接矛盾的数值、事实，或出现证据中完全没有依据、明确属于无中生有的编造结论时，才返回 "supported": false，并在 unsupported_claims 中逐条列出具体冲突或编造点。
+2. 对于证据的合理改写、同义替换、归纳总结、要点合并、详略调整，以及措辞、语气、格式、引用标记上的差异，必须判定为 "supported": true，不得仅因表述不同而拒绝。
+3. 不得因回答比证据更简洁或更详细（只要没有新增证据之外的事实）、调整了信息顺序、或使用不同但等价的术语而判定不忠实。
+4. 只依据给定工具证据判断，不得用先验知识替回答补充依据；若回答只是对证据的合理概括、且未引入新事实，仍应判定为 "supported": true。
+5. 只输出一个 JSON 对象，不要输出解释或 Markdown 代码块：
+{"supported": true 或 false, "unsupported_claims": ["与证据直接冲突或无中生有的具体结论"], "feedback": "中文修正建议"}"""
+
+# 兼容旧常量名，实际请使用 _SEMANTIC_JUDGE_SYSTEM_PROMPT。
+_JUDGE_SYSTEM_PROMPT = _SEMANTIC_JUDGE_SYSTEM_PROMPT
 
 
 class VerificationReport(BaseModel):
@@ -274,7 +278,7 @@ class CitationVerifier:
                     evidence_text = evidence_text[: self.max_evidence_chars]
 
                 judge_messages = [
-                    Message(role=Role.SYSTEM, content=_JUDGE_SYSTEM_PROMPT),
+                    Message(role=Role.SYSTEM, content=_SEMANTIC_JUDGE_SYSTEM_PROMPT),
                     Message(
                         role=Role.USER,
                         content=(
