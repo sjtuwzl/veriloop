@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/sjtuwzl/veriloop/actions/workflows/ci.yml/badge.svg)](https://github.com/sjtuwzl/veriloop/actions/workflows/ci.yml)
 
-**VeriLoop** 是一款从零手写（不依赖 LangChain / CrewAI 黑盒封装）的 Python 异步 Agent 引擎，面向**技术文档、论文研读与实验数据分析**场景。项目深度吸收腾讯开源企业级知识框架 **WeKnora** 的生产级工程思想，并针对其实际短板在**自适应路由、反思核验、事件驱动协作与轨迹级评测**四个维度完成了差异化重构。
+**VeriLoop** 是一款轻量级 Python 异步 Agentic RAG 与研究任务引擎，面向**技术文档、论文研读与实验数据分析**场景。项目借鉴开源企业级知识框架 **WeKnora** 的工程实践，并在**自适应路由、引文反思核验、GraphRAG 多跳召回、异步任务治理与轨迹级消融评测**等维度进行了模块化实现与验证。
 
 ---
 
@@ -48,7 +48,7 @@ flowchart TB
 
 ## 核心特性与工程亮点
 
-1. **手写无状态 ReAct 引擎（`veriloop/core/engine.py`, `llm.py`）**
+1. **无状态异步 ReAct 引擎（`veriloop/core/engine.py`, `llm.py`）**
    * 跨轮无状态（历史每轮从 SQLite 按预算重建），原生支持停顿超时（Stall Timeout）、双通道思考切分（`reasoning_content` + `<think>` 状态机）、空回复 Nudge、死循环检测、运行中 **Steer 纠偏**与异常抢救降级合成。
 2. **工具治理与并发屏障（`veriloop/tools/registry.py`, `data_tools.py`, `skill_loader.py`）**
    * `first-wins` 防工具同名劫持、字典序稳定导出（保障 Prompt Cache 命中）、JSON 畸形修复与参数类型纠偏、**只读并发 + 副作用串行屏障**、输出头 70% / 尾 30% 截断；
