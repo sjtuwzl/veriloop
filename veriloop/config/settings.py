@@ -109,6 +109,18 @@ class Settings(BaseSettings):
         alias="VERILOOP_ENABLE_GUARDRAIL",
         description="是否启用 Fail-Closed 安全审校器",
     )
+    enable_graph_rag: bool = Field(
+        default=True,
+        alias="VERILOOP_ENABLE_GRAPH_RAG",
+        description="是否启用知识图谱 1-2 跳子图扩展召回（GraphRAG）",
+    )
+
+    # --- 可选生产基础设施配置（未配置时自动降级本地实现） ---
+    redis_url: str = Field(
+        default="",
+        alias="VERILOOP_REDIS_URL",
+        description="可选 Redis 连接串（如 redis://localhost:6379/0），用于缓存与限流",
+    )
 
 
 @lru_cache(maxsize=1)

@@ -55,15 +55,25 @@ class VeriLoopApp:
         skill_dirs: list[str | Path] | None = None,
         llm_client: Any | None = None,
         retrieval_provider: RetrievalModelProvider | None = None,
+        retrieval_cache: Any | None = None,
+        retrieval_circuit_breaker: Any | None = None,
         access_level: AccessLevel = AccessLevel.AUTO_WRITE,
         run_mode: RunMode = RunMode.ATTENDED,
     ) -> None:
         self.settings = settings
         self.db_path = Path(db_path)
+        self._retrieval_cache = retrieval_cache
+        self._retrieval_circuit_breaker = retrieval_circuit_breaker
         self.llm = llm_client or LLMClient(settings)
         self.storage = SQLiteStorage(self.db_path)
         self.knowledge_store = KnowledgeStore()
-        self.retriever = HybridRetriever(self.knowledge_store, provider=retrieval_provider)
+        self.retriever = HybridRetriever(
+            self.knowledge_store,
+            provider=retrieval_provider,
+            enable_graph_rag=self.settings.enable_graph_rag,
+            cache=self._retrieval_cache,
+            circuit_breaker=self._retrieval_circuit_breaker,
+        )
         self.dataset_catalog = DatasetCatalog()
         self.skill_manager = SkillManager(skill_dirs or [])
         self.memory_manager = MemoryManager(self.db_path, llm_client=self.llm)
@@ -90,6 +100,9 @@ class VeriLoopApp:
         self.retriever = HybridRetriever(
             self.knowledge_store,
             provider=self.retriever._provider,
+            enable_graph_rag=self.settings.enable_graph_rag,
+            cache=self._retrieval_cache,
+            circuit_breaker=self._retrieval_circuit_breaker,
         )
 
         # 3) 发现本地 Agent Skills（Level 1 目录随后注入 System Prompt）。

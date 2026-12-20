@@ -81,7 +81,7 @@ pip install -e ".[web,dev]"
 cp .env.example .env        # 填入你的 SILICONFLOW_API_KEY
 ```
 
-### 2. 运行全量单元测试（54 项离线单测，~1.5 秒全绿）
+### 2. 运行全量单元测试（59 项离线单测，~2.5 秒全绿）
 ```bash
 pytest -v
 ```
@@ -96,10 +96,14 @@ python -m veriloop.main --web --port 8000
 * **流式研究查询窗口**：SSE 实时展示路由决策、思考过程、工具调用时间线、引文核验状态与高亮 `[cN]`/`[dN]` 引用，点击引文标记即可弹窗溯源原文片段；支持运行中 Steer 纠偏与多轮会话管理。
 * **治理与记忆管理页**：集中处理 HITL 审批（放行/拒绝挂起中的高权限操作），并对长期记忆条目执行确认/拒绝，拒绝后自动生成抑制记录。
 
-### 4. Docker 一键启动（Web 控制台）
+### 4. Docker / Docker Compose 一键启动（API + Worker + Redis）
 ```bash
+# 单容器快速启动
 docker build -t veriloop .
 docker run -p 8000:8000 --env-file .env veriloop
+
+# 多服务生产编排（veriloop-api + veriloop-worker + redis）
+docker compose up --build
 ```
 * 镜像基于 `python:3.12-slim`，以 `pip install -e ".[web]"` 安装依赖，默认以 `0.0.0.0:8000` 启动 Web 服务；`.env` 通过 `--env-file` 注入，无需打进镜像。
 
@@ -118,6 +122,9 @@ python -m veriloop.main --eval --concurrency 5
 
 # 8 轮连续会话上下文工程消融（对比 context_opt_on vs context_opt_off）
 python -m veriloop.eval.multiturn_bench
+
+# 后端性能压测与 GraphRAG 多跳消融（缓存/熔断/异步队列并发/FastAPI 压测）
+python -m veriloop.eval.perf_bench
 ```
 
 ---
@@ -150,23 +157,53 @@ python -m veriloop.eval.multiturn_bench
 
 在输出体量基本一致（`7,899` vs `8,095` completion tokens）的前提下，三层上下文工程在 8 轮连续追问中累计节省 **47.9% Prompt Tokens**（第 8 轮单轮输入从 `27,592` 压降至 `11,433`）。
 
+### 3. 后端性能分析与 GraphRAG 多跳消融（`python -m veriloop.eval.perf_bench`）
+
+#### (a) GraphRAG 多跳实体链召回消融（工业供应链 BOM 语料，6 道 2–3 跳上游→下游查询）
+
+| Method | Recall@5 | MRR@5 | Avg Latency (ms) | Avg Graph Triples |
+| :--- | :---: | :---: | :---: | :---: |
+| BM25 Only | 0.00% | 0.0000 | 0.191 | 0.00 |
+| **BM25 + GraphRAG (3-hop)** | **100.00%** | **0.3056** | **0.946** | **10.83** |
+
+#### (b) Embedding 缓存加速比与熔断器（Circuit Breaker）降级耗时（模拟 35ms 上游 RTT）
+
+| Benchmark | Baseline | Optimized | Improvement |
+| :--- | :---: | :---: | :---: |
+| **高频查询缓存（60 次）** | 41.93 ms / 23.85 QPS | **6.95 ms / 143.83 QPS**（83.3% 命中） | **6.03× 加速** |
+| **持续 503 故障熔断（20 次）** | 40.96 ms（每次等待失败） | **6.13 ms**（17/20 快速短路，20/20 降级 BM25） | **-85.0% 延迟** |
+
+#### (c) 异步任务队列（`AsyncJobQueue`）多并发扩展、幂等与容错（64 个 35ms I/O 任务）
+
+| Concurrency | Total Time (ms) | Throughput (jobs/s) | Speedup vs C=1 | P50 (ms) | P95 (ms) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | 2,709.49 | 23.62 | 1.00× | 1,373.93 | 2,574.80 |
+| 4 | 706.08 | 90.64 | **3.84×** | 375.86 | 704.66 |
+| 8 | 368.34 | 173.75 | **7.36×** | 189.77 | 366.64 |
+| 16 | 204.95 | 312.27 | **13.22×** | 109.56 | 201.93 |
+
+* **幂等去重**：30 次重复 `Idempotency-Key` 请求 **100.0% 去重**（仅落库 1 条任务）；
+* **重试与死信隔离**：瞬时故障重试成功率 **100.0%（5/5）**，永久故障 **100% 转入 `DEAD_LETTER`**；
+* **FastAPI 并发压测与限流**：200 并发请求吞吐 **196.17 req/s**、成功率与 `X-Request-ID` 透传覆盖率均 **100.0%**；滑动窗口限流（50/60s）在 80 突发请求下精确放行 50 / 拦截 30。
+
 ---
 
 ## 目录结构
 
 ```text
 veriloop/
-├── config/settings.py         # 全局配置、硅基流动异构模型路由表、6 个消融开关
-├── core/                      # types, llm, engine, router, verifier
+├── config/settings.py         # 全局配置、硅基流动异构模型路由表、7 个消融开关、Redis 配置
+├── core/                      # types, llm, engine, router, verifier, graph_runtime (StateGraph)
 ├── context/                   # handles, token_estimator, compactor, history
-├── rag/                       # ingestion (结构感知分块), retriever (BM25+Vec+RRF+Rerank+MMR)
+├── rag/                       # ingestion (结构感知+PDF), graph (GraphRAG), retriever (BM25+Vec+Graph+RRF+Rerank+MMR)
+├── infra/                     # cache (Redis/Memory+限流+熔断+Prometheus), jobs (异步队列), worker, storage_protocol
 ├── tools/                     # base, registry, rag_tools, data_tools (DuckDB), skill_loader
-├── governance/                # policy, hitl (Hot→Suspended), guardrail (Fail-Closed)
+├── governance/                # policy, hitl (Hot→Suspended), guardrail (Fail-Closed + 间接注入清洗)
 ├── collaboration/             # artifacts (art://N), orchestrator (asyncio 事件驱动)
 ├── memory/manager.py          # Pending 确认制 + 拒绝抑制长期记忆
 ├── storage/db.py              # SQLite 异步持久化 (docs/chunks/turns/checkpoints/traces)
-├── eval/                      # metrics, runner, multiturn_bench, dataset (语料 + benchmark.jsonl)
-├── web/                       # FastAPI + SSE 后端与可视化控制台前端 (自建库 / API 选择 / 查询窗口)
+├── eval/                      # metrics, runner, multiturn_bench, perf_bench, dataset (语料 + benchmark.jsonl)
+├── web/                       # FastAPI + SSE 后端（/api/metrics, /metrics, /api/jobs, /graph）与可视化控制台
 ├── app.py                     # 端到端集成门面 VeriLoopApp
 └── main.py                    # CLI 交互、Web 启动与一键消融入口
 ```

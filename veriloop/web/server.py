@@ -14,13 +14,14 @@ import re
 import shutil
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -28,6 +29,13 @@ from veriloop.app import VeriLoopApp
 from veriloop.config.settings import Settings, get_settings
 from veriloop.core.types import AgentEvent, EventType, Message, ModelTier, Role
 from veriloop.governance.hitl import ApprovalResolution
+from veriloop.infra.cache import (
+    CircuitBreaker,
+    MetricsCollector,
+    RateLimiter,
+    build_cache_backend,
+)
+from veriloop.infra.jobs import AsyncJobQueue
 from veriloop.main import _EvalAutoApproveBroker, _SAMPLE_SKILLS_DIR, _discover_sample_corpus
 from veriloop.memory.manager import MemoryCategory, MemoryStatus
 from veriloop.rag.retriever import SiliconFlowRetrievalClient
@@ -182,6 +190,7 @@ class ConfigUpdateRequest(BaseModel):
     enable_handle_isolation: bool | None = None
     enable_compaction: bool | None = None
     enable_history_redaction: bool | None = None
+    enable_graph_rag: bool | None = None
 
 
 class ChatStreamRequest(BaseModel):
@@ -194,6 +203,13 @@ class ChatStreamRequest(BaseModel):
 class SteerRequest(BaseModel):
     request_id: str = Field(..., min_length=1)
     message: str = Field(..., min_length=1)
+
+
+class JobSubmitRequest(BaseModel):
+    job_type: str = Field(..., min_length=1)
+    kb_id: str = "default"
+    idempotency_key: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +242,22 @@ class WebRuntimeManager:
 
         self._load_persisted_config()
         self._ensure_default_kb()
+
+        self.cache = build_cache_backend(self._settings.redis_url)
+        self.rate_limiter = RateLimiter(max_requests=120, window_sec=60.0)
+        self.embed_breaker = CircuitBreaker(
+            "embedding",
+            failure_threshold=3,
+            recovery_timeout_sec=30.0,
+        )
+        self.metrics = MetricsCollector()
+        self.job_queue = AsyncJobQueue(self.data_dir / "jobs.db", concurrency=4)
+        self.job_queue.register_handler("ingest_note", self._job_ingest_note)
+        self.job_queue.register_handler("import_demo", self._job_import_demo)
+        self.job_queue.register_handler(
+            "import_supply_chain",
+            self._job_import_supply_chain,
+        )
 
         self._app_cache: dict[str, VeriLoopApp] = {}
         self._app_lock = asyncio.Lock()
@@ -262,6 +294,7 @@ class WebRuntimeManager:
             "enable_handle_isolation": "enable_handle_isolation",
             "enable_compaction": "enable_compaction",
             "enable_history_redaction": "enable_history_redaction",
+            "enable_graph_rag": "enable_graph_rag",
         }
         for ui_key, setting_key in mapping.items():
             if ui_key in raw and raw[ui_key] is not None:
@@ -287,6 +320,7 @@ class WebRuntimeManager:
             "enable_handle_isolation": self._settings.enable_handle_isolation,
             "enable_compaction": self._settings.enable_compaction,
             "enable_history_redaction": self._settings.enable_history_redaction,
+            "enable_graph_rag": self._settings.enable_graph_rag,
         }
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.config_path.write_text(
@@ -315,6 +349,7 @@ class WebRuntimeManager:
             "enable_handle_isolation": s.enable_handle_isolation,
             "enable_compaction": s.enable_compaction,
             "enable_history_redaction": s.enable_history_redaction,
+            "enable_graph_rag": s.enable_graph_rag,
             "presets": PROVIDER_PRESETS,
         }
 
@@ -346,6 +381,7 @@ class WebRuntimeManager:
             "enable_handle_isolation",
             "enable_compaction",
             "enable_history_redaction",
+            "enable_graph_rag",
         ):
             val = getattr(req, flag)
             if val is not None:
@@ -428,6 +464,8 @@ class WebRuntimeManager:
                 skill_dirs=[_SAMPLE_SKILLS_DIR],
                 llm_client=llm_client,
                 retrieval_provider=provider,
+                retrieval_cache=self.cache,
+                retrieval_circuit_breaker=self.embed_breaker,
             )
             await app.initialize()
             for ds in meta.get("datasets", []):
@@ -696,6 +734,65 @@ class WebRuntimeManager:
             "has_vectors": app.knowledge_store.has_vectors(),
         }
 
+    async def import_supply_chain(self, kb_id: str) -> dict[str, Any]:
+        """导入工业供应链 BOM 指南与供应商质量指标 CSV，返回导入计数与图谱三元组数。"""
+        meta = self._read_meta(kb_id)
+        app = await self.get_app(kb_id)
+        source_dir = _PROJECT_ROOT / "examples" / "supply_chain"
+        guide_path = source_dir / "bom_and_process_guide.md"
+        metrics_path = source_dir / "supplier_quality_metrics.csv"
+        if not guide_path.exists() or not metrics_path.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Supply chain demo files not found under '{source_dir}'",
+            )
+
+        existing_titles = {d.title for d in app.knowledge_store.list_documents()}
+        imported_docs = 0
+        if guide_path.stem not in existing_titles:
+            await app.ingest_file(guide_path, title=guide_path.stem)
+            imported_docs += 1
+
+        ds_list = list(meta.get("datasets", []))
+        existing_ds_ids = {d["dataset_id"] for d in ds_list}
+        imported_datasets = 0
+        ds_id = metrics_path.stem
+        if ds_id not in existing_ds_ids:
+            entry = app.register_dataset(metrics_path, dataset_id=ds_id, title=metrics_path.name)
+            ds_list.append(
+                {
+                    "dataset_id": entry.dataset_id,
+                    "title": entry.title,
+                    "path": str(metrics_path),
+                    "file_type": entry.file_type,
+                }
+            )
+            imported_datasets += 1
+        meta["datasets"] = ds_list
+        self._write_meta(kb_id, meta)
+
+        return {
+            "imported_docs": imported_docs,
+            "imported_datasets": imported_datasets,
+            "triple_count": len(app.knowledge_store.graph.triples),
+        }
+
+    async def _job_ingest_note(self, payload: dict[str, Any]) -> dict[str, Any]:
+        kb_id = str(payload.get("kb_id") or "default")
+        title = str(payload.get("title") or "").strip()
+        content = str(payload.get("content") or "")
+        if not title or not content:
+            raise ValueError("ingest_note requires non-empty 'title' and 'content'")
+        return await self.add_note(kb_id, CreateNoteRequest(title=title, content=content))
+
+    async def _job_import_demo(self, payload: dict[str, Any]) -> dict[str, Any]:
+        kb_id = str(payload.get("kb_id") or "default")
+        return await self.import_demo_corpus(kb_id)
+
+    async def _job_import_supply_chain(self, payload: dict[str, Any]) -> dict[str, Any]:
+        kb_id = str(payload.get("kb_id") or "default")
+        return await self.import_supply_chain(kb_id)
+
 
 # ---------------------------------------------------------------------------
 # FastAPI App Factory
@@ -714,7 +811,15 @@ def create_app(
         llm_client_factory=llm_client_factory,
     )
 
-    api = FastAPI(title="VeriLoop Web Console", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_api: FastAPI):
+        await runtime.job_queue.start_workers()
+        try:
+            yield
+        finally:
+            await runtime.job_queue.stop_workers()
+
+    api = FastAPI(title="VeriLoop Web Console", version="0.1.0", lifespan=lifespan)
     api.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -722,11 +827,68 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @api.middleware("http")
+    async def observability_middleware(request: Request, call_next: Callable[[Request], Any]) -> Any:
+        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        runtime.metrics.inc("http_requests")
+        t0 = time.perf_counter()
+        try:
+            response = await call_next(request)
+        finally:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            runtime.metrics.observe_latency("http_latency", elapsed_ms)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
     api.state.runtime = runtime
 
     @api.get("/api/health")
     async def health() -> dict[str, Any]:
         return {"status": "ok", "service": "veriloop-web"}
+
+    # --- Observability & Async Jobs ---
+
+    @api.get("/api/metrics")
+    async def get_metrics() -> dict[str, Any]:
+        return {
+            **runtime.metrics.snapshot(),
+            "cache": runtime.cache.stats(),
+            "rate_limiter": runtime.rate_limiter.stats(),
+            "circuit_breaker": runtime.embed_breaker.stats(),
+            "jobs": await runtime.job_queue.stats(),
+        }
+
+    @api.get("/metrics")
+    async def prometheus_metrics() -> PlainTextResponse:
+        return PlainTextResponse(
+            runtime.metrics.render_prometheus(),
+            media_type="text/plain; version=0.0.4",
+        )
+
+    @api.post("/api/jobs")
+    async def submit_job(req: JobSubmitRequest) -> dict[str, Any]:
+        job_payload = dict(req.payload)
+        if req.kb_id != "default" and "kb_id" not in job_payload:
+            job_payload["kb_id"] = req.kb_id
+        rec, dedup = await runtime.job_queue.submit(
+            req.job_type,
+            job_payload,
+            kb_id=req.kb_id,
+            idempotency_key=req.idempotency_key,
+        )
+        return {"job": rec.model_dump(), "deduplicated": dedup}
+
+    @api.get("/api/jobs")
+    async def list_jobs() -> dict[str, Any]:
+        return {"jobs": [j.model_dump() for j in await runtime.job_queue.list_jobs(limit=50)]}
+
+    @api.get("/api/jobs/{job_id}")
+    async def get_job(job_id: str) -> dict[str, Any]:
+        job = await runtime.job_queue.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        return job.model_dump()
 
     # --- Config & API Selection ---
 
@@ -829,6 +991,15 @@ def create_app(
     @api.post("/api/kbs/{kb_id}/import-demo")
     async def import_demo(kb_id: str) -> dict[str, Any]:
         return await runtime.import_demo_corpus(kb_id)
+
+    @api.get("/api/kbs/{kb_id}/graph")
+    async def get_kb_graph(kb_id: str) -> dict[str, Any]:
+        app = await runtime.get_app(kb_id)
+        return app.knowledge_store.graph.summary()
+
+    @api.post("/api/kbs/{kb_id}/import-supply-chain")
+    async def import_supply_chain(kb_id: str) -> dict[str, Any]:
+        return await runtime.import_supply_chain(kb_id)
 
     # --- Long-Term Memory Management ---
 

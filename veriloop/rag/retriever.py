@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections import Counter
@@ -23,6 +24,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from veriloop.config.settings import Settings
+from veriloop.rag.graph import KnowledgeGraphStore
 from veriloop.rag.ingestion import Chunk, Document
 
 SearchMode = Literal["hybrid", "semantic", "keyword"]
@@ -208,6 +210,8 @@ class SearchResponse(BaseModel):
     rerank_applied: bool = False
     rerank_rejected: bool = False
     total_candidates: int = 0
+    graph_hits: int = 0
+    graph_triples: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class KnowledgeStore:
@@ -219,6 +223,7 @@ class KnowledgeStore:
         self.doc_chunks: dict[str, list[Chunk]] = {}
         self.embeddings: dict[str, list[float]] = {}
         self.bm25 = BM25Index()
+        self.graph = KnowledgeGraphStore()
 
     def add_document(
         self,
@@ -235,6 +240,12 @@ class KnowledgeStore:
             self.chunks[chunk.chunk_id] = chunk
             if embeddings is not None and idx < len(embeddings):
                 self.embeddings[chunk.chunk_id] = _l2_normalize(embeddings[idx])
+            self.graph.add_chunk(
+                chunk_id=chunk.chunk_id,
+                doc_id=chunk.doc_id,
+                content=chunk.content,
+                section_path=chunk.section_path,
+            )
 
         self._rebuild_bm25()
 
@@ -281,6 +292,9 @@ class HybridRetriever:
         rerank_threshold: float = 0.25,
         rerank_rescue_floor: float = 0.10,
         mmr_lambda: float = 0.7,
+        enable_graph_rag: bool = True,
+        cache: Any | None = None,
+        circuit_breaker: Any | None = None,
     ) -> None:
         self._store = store
         self._provider = provider
@@ -288,6 +302,9 @@ class HybridRetriever:
         self._rerank_threshold = rerank_threshold
         self._rerank_rescue_floor = rerank_rescue_floor
         self._mmr_lambda = mmr_lambda
+        self._enable_graph_rag = enable_graph_rag
+        self._cache = cache
+        self._circuit_breaker = circuit_breaker
 
     async def index_document(self, doc: Document, chunks: list[Chunk]) -> None:
         """入库并自动计算分块向量（若配置了 provider）；无 provider 时仅建 BM25 索引。"""
@@ -296,6 +313,42 @@ class HybridRetriever:
             texts = [_format_chunk_for_model(c) for c in chunks]
             vectors = await self._provider.embed_texts(texts)
         self._store.add_document(doc, chunks, embeddings=vectors)
+
+    async def _embed_query_cached(self, query: str) -> list[float] | None:
+        """查询向量化（带缓存与熔断保护）；任何异常返回 None 以安全降级到 BM25。"""
+        cache_key = f"emb:{hashlib.sha256(query.encode('utf-8')).hexdigest()[:24]}"
+        if self._cache is not None:
+            try:
+                cached = await self._cache.get(cache_key)
+            except Exception:
+                cached = None
+            if cached is not None:
+                return [float(x) for x in cached]
+
+        provider = self._provider
+        if provider is None:
+            return None
+
+        async def _call_provider() -> list[list[float]]:
+            return await provider.embed_texts([query])
+
+        try:
+            if self._circuit_breaker is not None:
+                vectors = await self._circuit_breaker.call(_call_provider)
+            else:
+                vectors = await _call_provider()
+        except Exception:
+            return None
+
+        if not vectors:
+            return None
+        vector = list(vectors[0])
+        if self._cache is not None:
+            try:
+                await self._cache.set(cache_key, vector, ttl_sec=600.0)
+            except Exception:
+                pass
+        return vector
 
     async def search(
         self,
@@ -307,9 +360,16 @@ class HybridRetriever:
         candidate_pool: int = 30,
         use_rerank: bool = True,
     ) -> SearchResponse:
+        graph_ranked: list[tuple[str, float]] = []
+        graph_triples_dicts: list[dict[str, Any]] = []
         allowed_chunk_ids = self._resolve_allowed_chunk_ids(doc_ids)
         if allowed_chunk_ids is not None and not allowed_chunk_ids:
-            return SearchResponse(requested_mode=mode, effective_mode=mode)
+            return SearchResponse(
+                requested_mode=mode,
+                effective_mode=mode,
+                graph_hits=len(graph_ranked),
+                graph_triples=graph_triples_dicts,
+            )
 
         effective_mode: SearchMode = mode
         mode_fallback: str | None = None
@@ -320,7 +380,7 @@ class HybridRetriever:
             effective_mode = "keyword"
             mode_fallback = "vector index unavailable; fell back to BM25 keyword search"
 
-        # ---------- Stage 1: 双路召回 & RRF 融合 ----------
+        # ---------- Stage 1: 多路召回（BM25 + Vector + GraphRAG）& RRF 融合 ----------
         bm25_ranked: list[tuple[str, float]] = []
         vec_ranked: list[tuple[str, float]] = []
 
@@ -333,25 +393,65 @@ class HybridRetriever:
 
         if effective_mode in ("hybrid", "semantic"):
             assert self._provider is not None
-            q_vec = (await self._provider.embed_texts([query]))[0]
-            vec_ranked = self._vector_search(
-                q_vec,
-                top_k=candidate_pool,
-                allowed_chunk_ids=allowed_chunk_ids,
-            )
+            q_vec = await self._embed_query_cached(query)
+            if q_vec is not None:
+                vec_ranked = self._vector_search(
+                    q_vec,
+                    top_k=candidate_pool,
+                    allowed_chunk_ids=allowed_chunk_ids,
+                )
+            elif effective_mode == "semantic":
+                effective_mode = "keyword"
+                mode_fallback = "embedding circuit open/failed; fell back to BM25"
+                bm25_ranked = self._store.bm25.search(
+                    query,
+                    top_k=candidate_pool,
+                    allowed_chunk_ids=allowed_chunk_ids,
+                )
 
+        if self._enable_graph_rag and self._store.graph.triples:
+            traversed, raw_graph_chunks = self._store.graph.expand_query(
+                query,
+                max_hops=3,
+                max_chunks=candidate_pool,
+            )
+            if allowed_chunk_ids is not None:
+                raw_graph_chunks = [
+                    (cid, sc) for cid, sc in raw_graph_chunks if cid in allowed_chunk_ids
+                ]
+            graph_ranked = raw_graph_chunks
+            graph_triples_dicts = [t.model_dump() for t in traversed[:12]]
+
+        channels: list[list[tuple[str, float]]] = []
         if effective_mode == "hybrid":
-            fused = _rrf_fuse([vec_ranked, bm25_ranked], k=self._rrf_k)
+            if vec_ranked:
+                channels.append(vec_ranked)
+            if bm25_ranked:
+                channels.append(bm25_ranked)
         elif effective_mode == "semantic":
-            fused = vec_ranked
+            if vec_ranked:
+                channels.append(vec_ranked)
         else:
-            fused = bm25_ranked
+            if bm25_ranked:
+                channels.append(bm25_ranked)
+
+        if graph_ranked:
+            channels.append(graph_ranked)
+
+        if len(channels) > 1:
+            fused = _rrf_fuse(channels, k=self._rrf_k)
+        elif len(channels) == 1:
+            fused = channels[0]
+        else:
+            fused = []
 
         if not fused:
             return SearchResponse(
                 requested_mode=mode,
                 effective_mode=effective_mode,
                 mode_fallback=mode_fallback,
+                graph_hits=len(graph_ranked),
+                graph_triples=graph_triples_dicts,
             )
 
         candidates = [
@@ -398,6 +498,8 @@ class HybridRetriever:
                 rerank_applied=rerank_applied,
                 rerank_rejected=rerank_rejected,
                 total_candidates=len(candidates),
+                graph_hits=len(graph_ranked),
+                graph_triples=graph_triples_dicts,
             )
 
         # ---------- Stage 3: MMR 多样性去冗 ----------
@@ -411,6 +513,8 @@ class HybridRetriever:
             rerank_applied=rerank_applied,
             rerank_rejected=rerank_rejected,
             total_candidates=len(candidates),
+            graph_hits=len(graph_ranked),
+            graph_triples=graph_triples_dicts,
         )
 
     def _resolve_allowed_chunk_ids(self, doc_ids: list[str] | None) -> set[str] | None:

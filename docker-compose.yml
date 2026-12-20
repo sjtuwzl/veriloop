@@ -1,0 +1,44 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  veriloop-api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+      VERILOOP_REDIS_URL: redis://redis:6379/0
+      VERILOOP_DATA_DIR: /app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+    command: ["python", "-m", "veriloop.web.server", "--host", "0.0.0.0", "--port", "8000"]
+
+  veriloop-worker:
+    build: .
+    environment:
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+      VERILOOP_REDIS_URL: redis://redis:6379/0
+      VERILOOP_DATA_DIR: /app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+    command: ["python", "-m", "veriloop.infra.worker"]
+
+volumes:
+  redis-data:
