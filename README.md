@@ -55,7 +55,7 @@ flowchart TB
    * **DuckDB 只读 SQL 分析**：固定视图名 `dataset`，纵深拦截写操作及 `read_csv`/`read_parquet` 等外部文件表函数；
    * **Skills 三级渐进式披露**：Prompt 仅注入名称简介（L1）→ 按需读 `SKILL.md`（L2）→ 受限子进程执行 `scripts/*.py`（L3，禁 `shell=True`，强路径隔离）。
 3. **透明四阶段混合检索（`veriloop/rag/`）**
-   * 章节面包屑 + 代码围栏保护分块 → 中英代码混合分词 BM25 + 硅基流动 `bge-m3` 向量 → **RRF 融合** → `bge-reranker-v2-m3` 重排（含阈值保底抢救与拒绝提示）→ **MMR（$\lambda=0.7$）** 相对比值归一化去冗。
+   * 多级标题层级 + 代码围栏保护分块 → 中英代码混合分词 BM25 + 硅基流动 `bge-m3` 向量 → **RRF 融合** → `bge-reranker-v2-m3` 重排（含阈值保底抢救与拒绝提示）→ **MMR（$\lambda=0.7$）** 相对比值归一化去冗。
 4. **硬核上下文工程（`veriloop/context/`）**
    * 短句柄隔离（`cN/dN/art://N`，固定 `artifact → chunk → doc` 编码顺序与词边界安全解码）；
    * 基于真实 API `Usage` 增量的自校准 Token 估算器；
