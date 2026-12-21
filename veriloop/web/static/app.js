@@ -377,8 +377,8 @@ function openCitationModal(cite) {
 function handleCitationClick(event) {
   const chip = event.target.closest(".cite-chip");
   if (!chip) return;
-  const cardEl = chip.closest(".msg-card-assistant");
-  const citations = (cardEl && citationsByCard.get(cardEl)) || {};
+  const rowEl = chip.closest(".msg-row.assistant") || chip.closest(".msg-card-assistant");
+  const citations = (rowEl && citationsByCard.get(rowEl)) || {};
   const alias = chip.dataset.cite || "";
   const cite = citations[alias];
   if (!cite) {
